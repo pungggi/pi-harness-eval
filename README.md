@@ -173,6 +173,10 @@ grading suite while keeping visible `unittest` tests available inside `repo/`.
 - **`task_02_refactor`**: Extract duplicated tax and coupon logic from `billing`
   into `billing/pricing.py`, add tiered coupons and `tax_exempt` support, and
   build a consolidated reporting module.
+- **`task_03_compaction_recall`**: Run 14 sequential telemetry batches that
+  force compaction via task-level `agent-settings.json`, then recall 10 exact
+  checkpoint identifiers closed-book (passes at 7 of 10 with intact protocol
+  and at least 1 completed compaction).
 
 See [`tasks/README.md`](tasks/README.md) for the full task contract, grading
 exit codes, and step-by-step instructions to add and validate new tasks with

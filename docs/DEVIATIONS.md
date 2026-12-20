@@ -158,3 +158,30 @@ Additions made by the implementation branches are merged here in wave 2.
   so the run counts as `failed`.
 - **Evidence**: probe with pytest 9.2, 2026-12-20: collection error exits 2
   without the option and 1 with it.
+
+## D17: Task-level `agent-settings.json` and `requirements.json`
+
+- **What**: tasks may include optional `agent-settings.json` (deep-merged over
+  setup settings, supporting the object key `"eval/{{EVAL_MODEL}}"`) and
+  `requirements.json` (declaring `min_compactions`).
+- **Why**: maintainer decision for v1.1 (`docs/PLAN-v1.1.md` sections 3.3 and
+  3.7). Recall tasks must force compaction regardless of setup defaults and
+  invalidate runs that complete with zero compactions.
+- **Evidence**: `docs/PLAN-v1.1.md` sections 3.3 and 3.7;
+  `scripts/check_tasks.py` lints both files and their unit tests cover valid
+  and invalid shapes.
+
+## D18: Threshold grading with `pass_threshold`
+
+- **What**: `tests/pytest.ini` may declare `pass_threshold = <k>` (a positive
+  integer). When set, `tests/conftest.py` prints a final `THRESHOLD_RESULT:`
+  line and exits `0` when all protocol tests pass and at least `k` fact tests
+  pass, even if some fact tests fail.
+- **Why**: maintainer decision for v1.1 (`docs/PLAN-v1.1.md` sections 3.5 and
+  3.6). Recall accuracy is inherently probabilistic across compactions, so
+  grading requires a minimum score threshold while keeping the runner's `0`/`1`
+  exit code contract unchanged.
+- **Evidence**: `docs/DESIGN-compaction-task.md` section 6;
+  `docs/TASK-VALIDATION.md` records `fail-before`, `determinism`, `planted`,
+  reference pass (8/10, exit `0`), and both near misses (6/10 and protocol
+  violation, exit `1`) in both `pytest` and `local` modes.

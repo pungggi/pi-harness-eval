@@ -4,6 +4,19 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- **Compaction and recall task (`tasks/task_03_compaction_recall`) with
+  threshold grading**: generates 14 sequential live operational dossiers using
+  fresh CSPRNG values and a salted SHA-256 journal, forces compaction through
+  task-level `agent-settings.json`, requires `min_compactions: 1` via
+  `requirements.json`, and grades 10 fact questions at `pass_threshold = 7`
+  alongside strict closed-book protocol checks. Why: tests whether a setup
+  preserves exact earlier tool output across compaction rather than only
+  summarizing it.
+
 ## [0.1.0] - 2026-12-20
 
 First working version. A real run of `stock-pi` with `deepseek-v4.1-flash`
