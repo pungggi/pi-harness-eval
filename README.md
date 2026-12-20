@@ -175,9 +175,11 @@ python3 eval_runner.py --report-setups --report-json report.json
 
 The runner starts a localhost-only capture server, runs each setup inside the image with a random dummy key, records only the first `/v1/chat/completions` system prompt and tool schemas (headers are discarded), and kills the probe container right away. See [`docs/SETUP-REPORT.md`](docs/SETUP-REPORT.md) for details, limits, and the HarnessTax evaluation.
 
+On Linux, the probe container runs with `--network host` so it can reach the loopback-only capture server. It never receives the real key or any other secret, and setups you do not trust should not be reported on a host with sensitive loopback services.
+
 | Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |
 | --- | --- | --- | --- | --- | --- | --- |
-| stock-pi | 4800 | 1200 | 4 | 2956 | 0 (agent_dir) | none |
+| stock-pi | 2335 | 583 | 4 | 2956 | 0 (agent_dir) | none |
 | report-setup | 5400 | 1350 | 4 | 2956 | 1 (prompt) | none |
 
 ## Reading the numbers
@@ -207,6 +209,10 @@ visible `unittest` tests available inside `repo/`.
   force compaction via task-level `agent-settings.json`, then recall 10 exact
   checkpoint identifiers closed-book (passes at 7 of 10 with intact protocol
   and at least 1 completed compaction).
+  - **Trust boundary**: The workspace is writable by the agent; the task makes
+    cheating visible (protocol tests, the `compactions` column, status
+    `invalid`, and the logged tool calls) instead of preventing it
+    cryptographically.
 
 See [`tasks/README.md`](tasks/README.md) for the full task contract, grading
 exit codes, and step-by-step instructions to add and validate new tasks with
@@ -224,7 +230,7 @@ Other coding-agent harnesses can also serve as baselines alongside `stock-pi`.
 CI runs on every push and checks the parts that are easy to get wrong:
 
 - **Definition of Done 1**: the image builds, and `pi --help`, `pi --version` and every flag the runner uses exist inside it.
-- **Definition of Done 2**: both tasks fail on the unmodified repo inside a `--network none` container with exit code 1, and planted cheat files do not change that.
+- **Definition of Done 2**: all three tasks fail on the unmodified repo inside a `--network none` container with exit code 1, and planted cheat files do not change that.
 - **Runner in Docker**: a stub `pi` proves the isolation without an API key: read-only setup, hidden tests unreachable, non-root user, scrubbed key, cheat, timeout and error handling, resume.
 - **Unit tests** on Python 3.11, 3.12, 3.14 and Windows.
 

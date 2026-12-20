@@ -66,13 +66,14 @@ class DockerSetupReportTests(unittest.TestCase):
             self.assertTrue(stock["system_prompt_text"].strip())
             self.assertGreater(stock["system_prompt_chars"], 0)
             self.assertEqual(len(stock["tool_names"]), 4)
+            self.assertEqual(stock["skills"], 0)
 
             self.assertEqual(custom["tools"], 4)
             self.assertGreater(
                 custom["system_prompt_chars"], stock["system_prompt_chars"]
             )
             self.assertEqual(custom["skills"], 1)
-            self.assertIn(custom["skills_source"], ("prompt", "agent_dir"))
+            self.assertEqual(custom["skills_source"], "prompt")
 
 
 if __name__ == "__main__":

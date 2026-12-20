@@ -954,6 +954,42 @@ class TaskSettingsTests(unittest.TestCase):
             with self.assertRaises(eval_runner.ConfigError):
                 eval_runner.validate_task(task_dir)
 
+            for label, payload in (
+                ("wrong_key", {"other/{{EVAL_MODEL}}": {"reserveTokens": 1000}}),
+                ("bare_value", {"model": "{{EVAL_MODEL}}"}),
+                (
+                    "nested_wrong_key",
+                    {
+                        "compaction": {
+                            "modelOverrides": {
+                                "other/{{EVAL_MODEL}}": {"reserveTokens": 1000}
+                            }
+                        }
+                    },
+                ),
+                ("list_value", {"models": ["{{EVAL_MODEL}}"]}),
+            ):
+                with self.subTest(case=label):
+                    (task_dir / "agent-settings.json").write_text(
+                        json.dumps(payload), encoding="utf-8"
+                    )
+                    with self.assertRaises(eval_runner.ConfigError):
+                        eval_runner.validate_task(task_dir)
+
+            (task_dir / "agent-settings.json").write_text(
+                json.dumps(
+                    {
+                        "compaction": {
+                            "modelOverrides": {
+                                "eval/{{EVAL_MODEL}}": {"reserveTokens": 1000}
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(eval_runner.validate_task(task_dir), "Do task.\n")
+
     def test_load_task_requirements_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             task_dir = Path(tmp) / "task_req"
