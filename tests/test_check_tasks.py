@@ -100,10 +100,44 @@ class TestCheckTasksLint(unittest.TestCase):
 
             self.assertTrue((grade_dir / "repo" / "calc.py").is_file())
             self.assertTrue((grade_dir / "tests" / "conftest.py").is_file())
+            self.assertTrue((grade_dir / "tests" / "pytest.ini").is_file())
             self.assertTrue((grade_dir / "tests" / "test_calc.py").is_file())
             self.assertTrue((grade_dir / "test_hidden.sh").is_file())
             self.assertFalse((grade_dir / "prompt.txt").exists())
             self.assertFalse((grade_dir / "repo" / "__pycache__").exists())
+
+    def test_stage_planted_files_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            task = tmp_path / "task"
+            shutil.copytree(FIXTURES_DIR / "valid_task", task)
+            grade_dir = tmp_path / "grade"
+            grade_dir.mkdir()
+            check_tasks.stage_grading_dir(task / "repo", task, grade_dir, plant_files=True)
+            for name in (
+                "conftest.py",
+                "pytest.ini",
+                "pyproject.toml",
+                "setup.cfg",
+                "tox.ini",
+                "sitecustomize.py",
+            ):
+                self.assertTrue((grade_dir / "repo" / name).is_file(), name)
+
+    def test_missing_or_wrong_pytest_ini_and_hidden_sh_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Path(tmp) / "task_bad_cfg"
+            shutil.copytree(FIXTURES_DIR / "valid_task", task)
+            (task / "tests" / "pytest.ini").write_text("[pytest]\naddopts = -q\n", encoding="utf-8", newline="\n")
+            (task / "test_hidden.sh").write_text(
+                "#!/usr/bin/env bash\n\"${PYTHON:-python3}\" -I -B -m pytest tests\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errors = check_tasks.lint_task(task)
+            joined = "\n".join(errors)
+            self.assertIn("tests/pytest.ini", joined)
+            self.assertIn("test_hidden.sh must contain exact invocation", joined)
 
     def test_cli_fail_before_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

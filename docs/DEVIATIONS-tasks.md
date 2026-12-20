@@ -31,3 +31,16 @@ Additions and host-specific adjustments discovered while implementing
 - **Evidence**: Host run of `python -m unittest discover -s tests -t . -v` on
   Python 3.14.0 failed with `ImportError` before adding `tests/__init__.py` and
   passed all 12 tests after adding it.
+
+## DT3: Hardened grading invocation (Addendum 1)
+
+- **What**: Added `tests/pytest.ini` (`[pytest]`) to every task and fixture,
+  pinned grading in `test_hidden.sh` and `scripts/check_tasks.py` to
+  `-c tests/pytest.ini --rootdir=. -p no:cacheprovider tests`, and added the
+  `planted` check in `scripts/check_tasks.py`.
+- **Why**: `python3 -I` ignores `PYTHONPATH` and working directory imports, so
+  pinning `-c` and `--rootdir=.` to grader-owned files guarantees that planted
+  `conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini`, or
+  `sitecustomize.py` inside `repo/` are never read.
+- **Evidence**: Manager review flag on D4 (Addendum 1 of 2026-12-20); verified
+  by the `planted` check on both tasks in `docs/TASK-VALIDATION.md`.

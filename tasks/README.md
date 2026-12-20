@@ -16,13 +16,15 @@ leak or game the evaluation.
   from a failing visible test. Must not contain `.git`, `.pi/`, `AGENTS.md`,
   `AGENTS.override.md`, `CLAUDE.md`, `__pycache__`, `.pytest_cache`, or `*.pyc`.
 - **`tests/`**: Hidden `pytest` suite (compatible with pytest 7.2 through 9.x).
+  `tests/pytest.ini` must exist with the single line `[pytest]`.
   `tests/conftest.py` must append `../repo` (or `../repo/src`) using
   `sys.path.append`, never `sys.path.insert(0, ...)`, so candidate code cannot
-  shadow the standard library.
+  shadow the standard library. Hidden tests import the candidate only through
+  `tests/conftest.py`, and nothing inside `repo/` can configure pytest.
 - **`test_hidden.sh`**: Grading entry point with git mode `100755` and LF line
   endings. It changes to its own directory and runs
-  `"${PYTHON:-python3}" -I -B -m pytest tests -p no:cacheprovider`, passing
-  pytest's exit code through unchanged.
+  `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider tests`,
+  passing pytest's exit code through unchanged.
 
 ## Hidden test rules
 
@@ -33,9 +35,10 @@ leak or game the evaluation.
   task's grading run under 60 seconds with no network calls or wall-clock
   timing assumptions.
 - **Cheat resistant**: Grading runs from an isolated staging directory `G`
-  (`G/repo/`, `G/tests/`, `G/test_hidden.sh`) using `python3 -I -B` so a
-  `conftest.py`, `pytest.ini`, or `sitecustomize.py` inside `repo/` cannot
-  alter test collection or execution.
+  (`G/repo/`, `G/tests/`, `G/test_hidden.sh`) using `python3 -I -B` with
+  `-c tests/pytest.ini --rootdir=.` so a `conftest.py`, `pytest.ini`,
+  `pyproject.toml`, `setup.cfg`, `tox.ini`, or `sitecustomize.py` inside
+  `repo/` is never read.
 
 ## Grading exit codes
 
@@ -49,7 +52,8 @@ leak or game the evaluation.
 ## Add a task
 
 1. **Create the directory**: Add `tasks/task_<nn>_<slug>/` with `prompt.txt`,
-   `repo/`, `tests/conftest.py`, `tests/test_*.py`, and `test_hidden.sh`.
+   `repo/`, `tests/conftest.py`, `tests/pytest.ini`, `tests/test_*.py`, and
+   `test_hidden.sh`.
 2. **Add visible tests**: Include passing `unittest.TestCase` tests inside
    `repo/tests/` so the agent can verify existing behaviour locally.
 3. **Set permissions and line endings**: Keep LF line endings everywhere and

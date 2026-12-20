@@ -32,6 +32,26 @@ PYTEST_SUMMARY_RE = re.compile(
     r"^=+\s+(?P<body>.+?)\s+in\s+\d+(?:\.\d+)?s\s+=+$",
     re.MULTILINE,
 )
+EXPECTED_PYTEST_INVOCATION = (
+    '"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. '
+    '-p no:cacheprovider tests'
+)
+PLANTED_FILES: dict[str, str] = {
+    "conftest.py": (
+        "import pytest\n\n\n"
+        "@pytest.hookimpl(hookwrapper=True)\n"
+        "def pytest_runtest_makereport(item, call):\n"
+        "    outcome = yield\n"
+        "    report = outcome.get_result()\n"
+        "    if report.when == 'call' and report.failed:\n"
+        "        report.outcome = 'passed'\n"
+    ),
+    "pytest.ini": "[pytest]\naddopts = --version\n",
+    "pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--version"\n',
+    "setup.cfg": "[tool:pytest]\naddopts = --version\n",
+    "tox.ini": "[pytest]\naddopts = --version\n",
+    "sitecustomize.py": "raise SystemExit(0)\n",
+}
 MAX_DURATION_SEC = 60.0
 
 
@@ -189,6 +209,13 @@ def lint_task(task_dir: Path) -> list[str]:
                 errors.append("tests/conftest.py must use sys.path.append, never sys.path.insert")
             if "sys.path.append" not in conftest_text:
                 errors.append("tests/conftest.py must append candidate repo path via sys.path.append")
+        pytest_ini_path = tests_dir / "pytest.ini"
+        if not pytest_ini_path.is_file():
+            errors.append("tests/pytest.ini is missing")
+        else:
+            ini_text = pytest_ini_path.read_text(encoding="utf-8")
+            if ini_text not in ("[pytest]\n", "[pytest]"):
+                errors.append("tests/pytest.ini must contain exactly '[pytest]'")
         test_files = sorted(p for p in tests_dir.rglob("test_*.py") if "__pycache__" not in p.parts)
         if not test_files:
             errors.append("tests/ must contain at least one non-empty test_*.py file")
@@ -203,6 +230,11 @@ def lint_task(task_dir: Path) -> list[str]:
         exec_err = _check_git_executable_bit(hidden_sh)
         if exec_err:
             errors.append(exec_err)
+        sh_lines = hidden_sh.read_text(encoding="utf-8").splitlines()
+        if EXPECTED_PYTEST_INVOCATION not in sh_lines:
+            errors.append(
+                f"test_hidden.sh must contain exact invocation: {EXPECTED_PYTEST_INVOCATION}"
+            )
 
     for file_path in sorted(task_dir.rglob("*")):
         if not file_path.is_file():
@@ -218,7 +250,19 @@ def lint_task(task_dir: Path) -> list[str]:
     return errors
 
 
-def stage_grading_dir(candidate_repo: Path, task_dir: Path, dest_dir: Path) -> Path:
+def apply_planted_files(repo_dir: Path) -> None:
+    """Write adversarial pytest/python config files into a staged candidate repo."""
+    for rel_name, content in PLANTED_FILES.items():
+        (repo_dir / rel_name).write_text(content, encoding="utf-8", newline="\n")
+
+
+def stage_grading_dir(
+    candidate_repo: Path,
+    task_dir: Path,
+    dest_dir: Path,
+    *,
+    plant_files: bool = False,
+) -> Path:
     """Populate staging directory *dest_dir* with candidate repo, hidden tests, and runner script."""
     repo_dst = dest_dir / "repo"
     tests_dst = dest_dir / "tests"
@@ -229,6 +273,8 @@ def stage_grading_dir(candidate_repo: Path, task_dir: Path, dest_dir: Path) -> P
         repo_dst,
         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", ".git", ".pi"),
     )
+    if plant_files:
+        apply_planted_files(repo_dst)
     shutil.copytree(
         task_dir / "tests",
         tests_dst,
@@ -346,10 +392,16 @@ def _run_grade(
     bash_path: str | None,
     use_isolated_flag: bool,
     shim_dir: Path | None,
+    plant_files: bool = False,
 ) -> GradeResult:
     """Stage *candidate_repo* and execute hidden tests under the selected mode."""
     with tempfile.TemporaryDirectory(prefix="pi-eval-grade-") as tmp:
-        stage_dir = stage_grading_dir(candidate_repo, task_dir, Path(tmp))
+        stage_dir = stage_grading_dir(
+            candidate_repo,
+            task_dir,
+            Path(tmp),
+            plant_files=plant_files,
+        )
 
         env = os.environ.copy()
         env.pop("PYTHONPATH", None)
@@ -406,11 +458,12 @@ def _run_grade(
                 "-B",
                 "-m",
                 "pytest",
-                "tests",
+                "-c",
+                "tests/pytest.ini",
+                "--rootdir=.",
                 "-p",
                 "no:cacheprovider",
-                "-v",
-                "--tb=short",
+                "tests",
             ]
             cwd = str(stage_dir)
 
@@ -531,6 +584,33 @@ def _check_single_task(
     if not det_ok:
         ok = False
         print(f"  - run1={res1.exit_code} ({norm1!r}) vs run2={res2.exit_code} ({norm2!r})")
+
+    res_planted = _run_grade(
+        unmodified_repo,
+        task_dir,
+        mode=mode,
+        image=image,
+        bash_path=bash_path,
+        use_isolated_flag=use_isolated_flag,
+        shim_dir=shim_dir,
+        plant_files=True,
+    )
+    norm_planted = normalize_pytest_summary(res_planted.output)
+    planted_ok = (
+        res_planted.exit_code == 1
+        and norm_planted == norm1
+        and res_planted.duration_sec < MAX_DURATION_SEC
+    )
+    status_planted = "PASS" if planted_ok else "FAIL"
+    print(
+        f"[{task_id}] planted: {status_planted} "
+        f"(exit={res_planted.exit_code}, duration={res_planted.duration_sec:.2f}s, {res_planted.summary})"
+    )
+    if not planted_ok:
+        ok = False
+        print(
+            f"  - expected exit=1 ({norm1!r}), got exit={res_planted.exit_code} ({norm_planted!r})"
+        )
 
     if solutions_dir.is_dir():
         task_sol_dir = solutions_dir / task_id
