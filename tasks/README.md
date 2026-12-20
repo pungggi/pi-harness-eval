@@ -23,7 +23,7 @@ leak or game the evaluation.
   `tests/conftest.py`, and nothing inside `repo/` can configure pytest.
 - **`test_hidden.sh`**: Grading entry point with git mode `100755` and LF line
   endings. It changes to its own directory and runs
-  `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider tests`,
+  `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider --continue-on-collection-errors tests`,
   passing pytest's exit code through unchanged.
 
 ## Hidden test rules
@@ -43,11 +43,24 @@ leak or game the evaluation.
 ## Grading exit codes
 
 - **`0`**: All hidden tests passed.
-- **`1`**: Tests ran and at least one failed (`fail-before` on unmodified `repo/`
-  must return `1`).
-- **`2` to `5` or other non-zero**: Infrastructure or collection error. Ensure
-  hidden tests import new modules or symbols inside test functions if those
-  symbols do not yet exist in the unmodified `repo/`.
+- **`1`**: Tests ran and at least one failed or errored, including collection
+  errors (`--continue-on-collection-errors` keeps them at `1`). `fail-before` on
+  the unmodified `repo/` must return `1` and report failing tests.
+- **`2` to `5` or other non-zero**: Infrastructure error (interrupted, pytest
+  internal error, usage error, no tests collected, missing interpreter).
+
+A candidate that deletes or renames a module the hidden tests import is a
+failing solution, not a broken harness. Prefer importing symbols that do not
+exist in the unmodified `repo/` inside test functions, so each shows up as a
+failing test rather than as one collection error.
+
+`check_tasks.py` only accepts an exit code together with a pytest summary line.
+An exit code of 1 without that line means pytest itself did not run, for
+example because it is not installed for that interpreter.
+
+A `__pycache__` directory left behind by a local test run makes the lint fail
+on purpose, because task repos are copied into the agent's workspace. Delete
+it, or run Python with `PYTHONDONTWRITEBYTECODE=1`.
 
 ## Add a task
 

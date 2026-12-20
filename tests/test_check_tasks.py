@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -205,6 +208,71 @@ class TestCheckTasksLint(unittest.TestCase):
                 "pytest",
             ])
             self.assertEqual(rc, 0)
+
+
+class TestSummaryStrictness(unittest.TestCase):
+    """An exit code of 1 only counts as "tests failed" when pytest ran."""
+
+    def test_summary_body_requires_a_pytest_summary_line(self) -> None:
+        line = "=" * 20 + " 14 failed, 14 passed in 0.14s " + "=" * 20 + "\n"
+        self.assertEqual(check_tasks.pytest_summary_body(line), "14 failed, 14 passed")
+        self.assertIsNone(check_tasks.pytest_summary_body("No module named pytest\n"))
+        self.assertIsNone(check_tasks.pytest_summary_body(""))
+
+    def test_outcome_predicates(self) -> None:
+        self.assertTrue(check_tasks._has_failed_tests("14 failed, 14 passed"))
+        self.assertFalse(check_tasks._has_failed_tests("1 error in 0.1s"))
+        self.assertFalse(check_tasks._has_failed_tests(None))
+        self.assertTrue(check_tasks._all_tests_passed("28 passed"))
+        self.assertTrue(check_tasks._all_tests_passed("28 passed, 2 warnings"))
+        self.assertFalse(check_tasks._all_tests_passed("11 failed, 2 passed"))
+        self.assertFalse(check_tasks._all_tests_passed("1 error"))
+        self.assertFalse(check_tasks._all_tests_passed("no tests ran"))
+        self.assertFalse(check_tasks._all_tests_passed(None))
+
+    def _run_with_fake_grade(self, result: "check_tasks.GradeResult") -> tuple[int, str]:
+        tasks_root = Path(tempfile.mkdtemp(prefix="pi-eval-strict-"))
+        self.addCleanup(shutil.rmtree, tasks_root, ignore_errors=True)
+        shutil.copytree(FIXTURES_DIR / "valid_task", tasks_root / "task_x")
+        buffer = io.StringIO()
+        with mock.patch.object(check_tasks, "_run_grade", return_value=result):
+            with contextlib.redirect_stdout(buffer):
+                rc = check_tasks.main([
+                    "--tasks-dir",
+                    str(tasks_root),
+                    "--solutions-dir",
+                    str(tasks_root / "no_solutions"),
+                    "--mode",
+                    "pytest",
+                ])
+        return rc, buffer.getvalue()
+
+    def test_exit_one_without_pytest_summary_is_not_a_passing_fail_before(self) -> None:
+        result = check_tasks.GradeResult(
+            exit_code=1,
+            duration_sec=0.1,
+            output="python: No module named pytest\n",
+            summary="python: No module named pytest",
+        )
+        rc, out = self._run_with_fake_grade(result)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no summary line", out)
+
+    def test_exit_one_with_errors_only_is_not_a_passing_fail_before(self) -> None:
+        output = "=" * 20 + " 1 error in 0.10s " + "=" * 20 + "\n"
+        result = check_tasks.GradeResult(
+            exit_code=1, duration_sec=0.1, output=output, summary="1 error"
+        )
+        rc, out = self._run_with_fake_grade(result)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no failing tests reported", out)
+
+    def test_hidden_script_pins_continue_on_collection_errors(self) -> None:
+        self.assertIn(
+            "--continue-on-collection-errors",
+            check_tasks.EXPECTED_PYTEST_INVOCATION,
+        )
+        self.assertEqual(check_tasks.lint_task(FIXTURES_DIR / "valid_task"), [])
 
 
 if __name__ == "__main__":

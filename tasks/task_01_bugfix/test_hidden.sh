@@ -4,5 +4,5 @@
 # Any other code: harness error.
 set -u
 cd "$(dirname "$0")" || exit 2
-"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider tests
+"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider --continue-on-collection-errors tests
 exit $?

@@ -35,7 +35,7 @@ Additions made by the implementation branches are merged here in wave 2.
 
 - **What**: hidden tests run with `/grade` as working directory over a copy of
   the workspace, with `python3 -I -B -m pytest -c tests/pytest.ini --rootdir=.
-  -p no:cacheprovider tests`. `-c` names a grader-owned configuration file and
+  -p no:cacheprovider --continue-on-collection-errors tests`. `-c` names a grader-owned configuration file and
   the only argument is the hidden tests directory.
 - **Why**: pytest must not read configuration or `conftest.py` files planted by
   the candidate, and the read-only mount must stay clean.
@@ -113,3 +113,48 @@ Additions made by the implementation branches are merged here in wave 2.
   `01a294e5-7fb9-702c-812c-2c18592da8fd`): "v1 IS FROZEN ... ONE EXCEPTION,
   owner-approved because his public Reddit reply promises it for v1: COST PER
   SOLVE, minimal".
+
+## D12: Pinned base image tag
+
+- **What**: the `Dockerfile` defaults `NODE_IMAGE` to `node:22-bookworm-slim`.
+- **Why**: the spec names `node:22-slim`. The pinned tag keeps the image on
+  Debian 12 (Python 3.11, `python3-pytest` 7.2.1) if the floating tag moves.
+- **Evidence**: `nodejs/docker-node` tag list: `22-bookworm-slim` exists,
+  `22-slim-bookworm` does not.
+
+## D13: Image contents
+
+- **What**: pi is installed with `npm install -g --ignore-scripts`; the apt
+  layer also installs `bash` and `ca-certificates`.
+- **Why**: mirrors pi's official container recipe; pi-coding-agent 1.10.0
+  declares no install scripts; HTTPS to the endpoint needs the certificates.
+- **Evidence**: `package.json` of `@earendil-works/pi-coding-agent` 1.10.0; pi
+  docs `containerization.md`.
+
+## D14: Preflight passes the key to `--list-models`
+
+- **What**: the preflight container gets `-e EVAL_API_KEY` by name.
+- **Why**: without the variable pi prints `No models available` for a provider
+  whose `apiKey` is `$EVAL_API_KEY`, so the model check could not run.
+- **Evidence**: host probe with the variable unset and set.
+
+## D15: Host-only `-E -B` fallback in the check script
+
+- **What**: `scripts/check_tasks.py` uses `-E -B` instead of `-I -B` on a host
+  where pytest is installed in the user site only, never in `docker` mode.
+- **Why**: `-I` excludes user site-packages. On such a host every check would
+  report `No module named pytest`, and an exit code of 1 would look like a
+  passing fail-before check. CI and the grading container always use `-I -B`.
+- **Evidence**: host probe of 2026-12-20: `python -I -B -m pytest --version`
+  exits 1, `-E -B` exits 0; the same script under a venv interpreter uses `-I`.
+
+## D16: `--continue-on-collection-errors`
+
+- **What**: the hidden test invocation passes `--continue-on-collection-errors`.
+- **Why**: a candidate that breaks an import used by the hidden tests causes
+  collection errors. Without the option pytest exits 2, which the runner maps
+  to `error` (infrastructure), so a broken solution would be retried and left
+  out of the statistics. With the option pytest reports the errors and exits 1,
+  so the run counts as `failed`.
+- **Evidence**: probe with pytest 9.2, 2026-12-20: collection error exits 2
+  without the option and 1 with it.

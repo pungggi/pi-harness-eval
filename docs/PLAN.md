@@ -117,7 +117,7 @@ docker run --rm --network none --user <uid>:<gid> -w /grade \
   bash error). The runner records `status=error` for such a run.
 - **Inside the script** (hardened after a manager review flag): `cd` next to the
   script, then run
-  `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider tests`.
+  `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider --continue-on-collection-errors tests`.
   `-c` names a grader-owned configuration file (`tests/pytest.ini`, content
   `[pytest]`), `--rootdir=.` pins the root directory to `/grade`, and the only
   argument is the hidden tests directory. `-I` ignores `PYTHONPATH` and does not
@@ -125,7 +125,10 @@ docker run --rm --network none --user <uid>:<gid> -w /grade \
   through the grader-owned `tests/conftest.py`. A `conftest.py`, `pytest.ini`,
   `pyproject.toml`, `setup.cfg` or `sitecustomize.py` planted in `repo/` is
   never read. `-B` writes no bytecode and the disabled cache plugin keeps the
-  read-only mount clean. The script passes pytest's exit code through unchanged.
+  read-only mount clean. `--continue-on-collection-errors` keeps a candidate
+  that breaks an import at exit code 1: without it pytest stops with exit code
+  2 on a collection error, which would grade a broken solution as an
+  infrastructure error. The script passes pytest's exit code through unchanged.
 - **Why a staging directory**: the candidate's own configuration files are never
   on pytest's lookup path, and the hidden tests stay outside the directory the
   agent could write to.
@@ -477,6 +480,12 @@ stored credential was used.
 - `--session <path|id>` opens an existing session; compaction is controlled by
   `compaction.reserveTokens` (default 16384) and `compaction.modelOverrides`
   keyed by `provider/modelId` (relevant for the v1.1 compaction task).
+- pytest exit codes, probed with pytest 9.2 and `python -I -B`: a collection
+  error exits 2 by default (`Interrupted: 1 error during collection`) and 1
+  with `--continue-on-collection-errors`; no tests collected exits 5; an
+  unknown path argument exits 4; a missing pytest module exits 1 without a
+  summary line, which is why `scripts/check_tasks.py` requires a pytest
+  summary line before it accepts an exit code.
 
 ## 6. Reddit thread 1ypjogc: decisions and roadmap
 

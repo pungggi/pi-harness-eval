@@ -151,7 +151,22 @@ The runner executes strictly one container at a time and checks preflight for an
 
 Small pass counts carry high variance: with 3 passes over 2 tasks (6 runs total), a single run swings the pass rate by 16.7 percentage points. Treat small differences as noise, and increase `--passes` or task count before drawing conclusions.
 
-<!-- TASKS-SECTION -->
+## Tasks
+
+Each benchmark task lives under `tasks/<task_id>/` and separates what the agent
+receives (`prompt.txt` and `repo/`) from hidden grading (`tests/` and
+`test_hidden.sh`). This prevents the agent from reading or modifying the
+grading suite while keeping visible `unittest` tests available inside `repo/`.
+
+- **`task_01_bugfix`**: Fix compound negative duration parsing in `durations.py`
+  while rejecting embedded signs and whitespace after a leading sign.
+- **`task_02_refactor`**: Extract duplicated tax and coupon logic from `billing`
+  into `billing/pricing.py`, add tiered coupons and `tax_exempt` support, and
+  build a consolidated reporting module.
+
+See [`tasks/README.md`](tasks/README.md) for the full task contract, grading
+exit codes, and step-by-step instructions to add and validate new tasks with
+`scripts/check_tasks.py`.
 
 ## Community Results
 

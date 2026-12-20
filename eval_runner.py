@@ -1399,7 +1399,11 @@ def execute_single_run(
         agent_dir = temp_root / "pi-agent"
         grade_dir = temp_root / "grade"
 
-        shutil.copytree(task_dir / "repo", workspace_dir)
+        shutil.copytree(
+            task_dir / "repo",
+            workspace_dir,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+        )
         agent_dir.mkdir(parents=True, exist_ok=True)
         (agent_dir / "models.json").write_text(
             json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"

@@ -34,7 +34,7 @@ PYTEST_SUMMARY_RE = re.compile(
 )
 EXPECTED_PYTEST_INVOCATION = (
     '"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. '
-    '-p no:cacheprovider tests'
+    '-p no:cacheprovider --continue-on-collection-errors tests'
 )
 PLANTED_FILES: dict[str, str] = {
     "conftest.py": (
@@ -303,6 +303,28 @@ def normalize_pytest_summary(output: str) -> str:
     return extract_pytest_summary(output)
 
 
+def pytest_summary_body(output: str) -> str | None:
+    """Return the final pytest summary body, or None when pytest wrote none.
+
+    Without a summary line the hidden tests did not run (for example because
+    pytest is missing), so an exit code of 1 must not count as "tests failed".
+    """
+    matches = list(PYTEST_SUMMARY_RE.finditer(output))
+    return matches[-1].group("body").strip() if matches else None
+
+
+def _has_failed_tests(body: str | None) -> bool:
+    """True when a pytest summary body reports at least one failing test."""
+    return body is not None and "failed" in body
+
+
+def _all_tests_passed(body: str | None) -> bool:
+    """True when a pytest summary body reports passes and no failure or error."""
+    if body is None or "passed" not in body:
+        return False
+    return not any(word in body for word in ("failed", "error"))
+
+
 def _probe_working_bash(bash_override: str | None) -> str | None:
     """Return a working bash executable path, or None if unavailable."""
     candidates: list[str] = []
@@ -463,6 +485,7 @@ def _run_grade(
                 "--rootdir=.",
                 "-p",
                 "no:cacheprovider",
+                "--continue-on-collection-errors",
                 "tests",
             ]
             cwd = str(stage_dir)
@@ -549,7 +572,12 @@ def _check_single_task(
         use_isolated_flag=use_isolated_flag,
         shim_dir=shim_dir,
     )
-    fail_before_ok = res1.exit_code == 1 and res1.duration_sec < MAX_DURATION_SEC
+    body1 = pytest_summary_body(res1.output)
+    fail_before_ok = (
+        res1.exit_code == 1
+        and _has_failed_tests(body1)
+        and res1.duration_sec < MAX_DURATION_SEC
+    )
     status_fb = "PASS" if fail_before_ok else "FAIL"
     print(
         f"[{task_id}] fail-before: {status_fb} "
@@ -557,6 +585,13 @@ def _check_single_task(
     )
     if not fail_before_ok:
         ok = False
+        if body1 is None:
+            print(
+                "  - pytest wrote no summary line, so the hidden tests did not run: "
+                f"{extract_pytest_summary(res1.output)}"
+            )
+        elif res1.exit_code == 1:
+            print(f"  - exit 1 but no failing tests reported: {body1}")
         if res1.duration_sec >= MAX_DURATION_SEC:
             print(f"  - duration {res1.duration_sec:.2f}s exceeded {MAX_DURATION_SEC}s")
 
@@ -574,6 +609,7 @@ def _check_single_task(
     det_ok = (
         res1.exit_code == res2.exit_code
         and norm1 == norm2
+        and pytest_summary_body(res2.output) is not None
         and res2.duration_sec < MAX_DURATION_SEC
     )
     status_det = "PASS" if det_ok else "FAIL"
@@ -598,6 +634,7 @@ def _check_single_task(
     norm_planted = normalize_pytest_summary(res_planted.output)
     planted_ok = (
         res_planted.exit_code == 1
+        and _has_failed_tests(norm_planted)
         and norm_planted == norm1
         and res_planted.duration_sec < MAX_DURATION_SEC
     )
@@ -641,7 +678,13 @@ def _check_single_task(
                 use_isolated_flag=use_isolated_flag,
                 shim_dir=shim_dir,
             )
-            cand_ok = res.exit_code == expected_code and res.duration_sec < MAX_DURATION_SEC
+            body = pytest_summary_body(res.output)
+            outcome_ok = _all_tests_passed(body) if expected_code == 0 else body is not None
+            cand_ok = (
+                res.exit_code == expected_code
+                and outcome_ok
+                and res.duration_sec < MAX_DURATION_SEC
+            )
             status_c = "PASS" if cand_ok else "FAIL"
             print(
                 f"[{task_id}] pass-after/{cand.name}: {status_c} "
@@ -649,6 +692,11 @@ def _check_single_task(
             )
             if not cand_ok:
                 ok = False
+                if not outcome_ok:
+                    print(
+                        f"  - expected {'all tests passed' if expected_code == 0 else 'a pytest summary line'}, "
+                        f"got: {res.summary}"
+                    )
 
     return ok
 
