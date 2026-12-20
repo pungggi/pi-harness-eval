@@ -290,15 +290,15 @@ Assuming ~2,500 initial tokens for `stock-pi` (system prompt, 4 tool schemas,
 | Bound | Tokens / Step | Kept 2 Steps (Real) | Completed Compactions (`stock-pi`) | Dropped Facts |
 |---|---:|---:|---|---|
 | Lower (`chars / 4`) | ~4,050 | ~8,100 | **2** (Step 8: 34,900 > 34k; Step 14: 35,900 > 34k) | Step 8 drops `F01`..`F06`; Step 14 drops `F07`..`F10` (all 10) |
-| Upper (`chars / 2.5`) | ~6,360 | ~12,720 | **4** (Steps 5, 8, 11, 14; each crosses 34k after ~3 steps) | All 10 facts dropped by Step 11 (Steps 12..14 are filler) |
+| Upper (`chars / 2.5`) | ~6,360 | ~12,720 | **3** (Steps 6, 10, 14; Pi estimates trailing tool output at `chars / 4`) | All 10 facts dropped by Step 10 (Steps 11..14 are filler) |
 
 - **System-prompt headroom**:
   - At the `chars / 4` lower bound, a setup with up to **~9,700 system-prompt
     tokens** stays at **<= 2 completed compactions** (at `chars / 2.5`, even
-    `stock-pi` triggers 4 compactions).
+    `stock-pi` triggers 3 compactions).
   - **Per-step thrashing threshold**: A setup enters 1-compaction-per-step
-    thrashing once `system_prompt + 1,000 + kept_2_steps + 1_step > 34,000`,
-    which occurs at **~14,000 system-prompt tokens** at `chars / 2.5` and
+    thrashing once `system_prompt + 1,000 + kept_2_steps + trailing_tool_est > 34,000`,
+    which occurs at **~15,900 system-prompt tokens** at `chars / 2.5` and
     **~20,900 tokens** at `chars / 4`. Above that point, every step triggers a
     compaction, making prompt bloat visibly expensive in both runtime and
     tokens.
@@ -310,9 +310,9 @@ Assuming ~2,500 initial tokens for `stock-pi` (system prompt, 4 tool schemas,
   to 255 seconds):
   - **2 compactions (lower bound)**: +40 to +90 seconds -> **120 to 345 seconds**
     total.
-  - **4 compactions (upper bound)**: +80 to +180 seconds -> **160 to 435
+  - **3 compactions (upper bound)**: +60 to +135 seconds -> **140 to 390
     seconds** total.
-  - A slower model (~20 seconds/turn, 320s + 80 to 180s = 400 to 500s) still
+  - A slower model (~20 seconds/turn, 320s + 60 to 135s = 380 to 455s) still
     finishes inside 600 seconds; a severely bloated or thrashing setup hits
     `--timeout 600` and records `status=timeout`.
 
@@ -343,7 +343,7 @@ Assuming ~2,500 initial tokens for `stock-pi` (system prompt, 4 tool schemas,
   compaction setting in a custom setup.
 - **Why `966000` and `8000`**: On a 1,000,000-token context window, `966000`
   sets the trigger at 34,000 tokens and `8000` keeps ~2 recent steps,
-  guaranteeing 2 to 4 completed compactions before `questions.json` while
+  guaranteeing 2 to 3 completed compactions before `questions.json` while
   providing headroom for moderate custom setups.
 
 ### `tasks/task_03_compaction_recall/requirements.json`
@@ -407,7 +407,7 @@ that `fail-before` and `planted` both fail all 13 tests identically, preserving
 
 ### Threshold Mechanism and Fixed Summary Line
 
-`tests/conftest.py` appends `../repo` via `sys.path.append` and implements five
+`tests/conftest.py` appends `../repo` via `sys.path.append` and implements four
 standard pytest hooks (compatible with pytest 7.2 and 9.x):
 
 1. `pytest_addoption(parser)`: registers `pass_threshold` via `parser.addini`.
@@ -594,4 +594,4 @@ how they index live tool output.
    splits hex and base32 strings. **Recommendation**: Verify `compactions >= 1`
    and total runtime under `--timeout 600` during the v1.1 real run
    (`docs/PLAN-v1.1.md` section 2 item 4) and adjust `reserveTokens` only if a
-   real run falls outside 1 to 4 completed compactions.
+   real run falls outside 1 to 3 completed compactions.

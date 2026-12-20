@@ -160,3 +160,78 @@ Ran 14 tests in 4.949s
 
 OK
 ```
+
+## v1.1 re-validation with `task_03_compaction_recall`
+
+Both `pytest` and `local` (Git Bash) modes were executed using the isolated
+host venv (`-I -B`) against the gitignored `solutions/` directory containing
+all three tasks. Every check exited `0`, and every grading run completed in
+under 1.0 second.
+
+### `local` mode (Git Bash)
+
+Command:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -B scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe" --solutions-dir <repo>/solutions
+```
+
+Output (exit code `0`):
+
+```text
+[task_01_bugfix] lint: PASS (exit=0)
+[task_01_bugfix] fail-before: PASS (exit=1, duration=0.78s, ======================================================= 14 failed, 14 passed in 0.16s ========================================================)
+[task_01_bugfix] determinism: PASS (exit=1, duration=0.80s, ======================================================= 14 failed, 14 passed in 0.15s ========================================================)
+[task_01_bugfix] planted: PASS (exit=1, duration=0.77s, ======================================================= 14 failed, 14 passed in 0.18s ========================================================)
+[task_01_bugfix] pass-after/repo: PASS (exit=0, duration=0.59s, ============================================================= 28 passed in 0.04s =============================================================)
+[task_01_bugfix] pass-after/near-miss-1: PASS (exit=1, duration=0.75s, ======================================================== 7 failed, 21 passed in 0.13s ========================================================)
+[task_01_bugfix] pass-after/near-miss-2: PASS (exit=1, duration=0.86s, ======================================================= 12 failed, 16 passed in 0.17s ========================================================)
+[task_02_refactor] lint: PASS (exit=0)
+[task_02_refactor] fail-before: PASS (exit=1, duration=0.80s, ======================================================== 13 failed, 2 passed in 0.26s ========================================================)
+[task_02_refactor] determinism: PASS (exit=1, duration=0.89s, ======================================================== 13 failed, 2 passed in 0.24s ========================================================)
+[task_02_refactor] planted: PASS (exit=1, duration=0.86s, ======================================================== 13 failed, 2 passed in 0.25s ========================================================)
+[task_02_refactor] pass-after/repo: PASS (exit=0, duration=0.62s, ============================================================= 15 passed in 0.07s =============================================================)
+[task_02_refactor] pass-after/near-miss-1: PASS (exit=1, duration=0.76s, ======================================================== 7 failed, 8 passed in 0.21s =========================================================)
+[task_02_refactor] pass-after/near-miss-2: PASS (exit=1, duration=0.70s, ======================================================== 6 failed, 9 passed in 0.16s =========================================================)
+[task_03_compaction_recall] lint: PASS (exit=0)
+[task_03_compaction_recall] fail-before: PASS (exit=1, duration=0.69s, ============================================================= 13 failed in 0.19s =============================================================) | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL
+[task_03_compaction_recall] determinism: PASS (exit=1, duration=0.61s, ============================================================= 13 failed in 0.16s =============================================================) | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL
+[task_03_compaction_recall] planted: PASS (exit=1, duration=0.62s, ============================================================= 13 failed in 0.16s =============================================================) | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL
+[task_03_compaction_recall] pass-after/repo: PASS (exit=0, duration=0.64s, ======================================================== 2 failed, 11 passed in 0.17s ========================================================) | THRESHOLD_RESULT: passed=8/10 required=7 protocol=ok status=PASS
+[task_03_compaction_recall] pass-after/near-miss-1: PASS (exit=1, duration=0.75s, ======================================================== 4 failed, 9 passed in 0.18s =========================================================) | THRESHOLD_RESULT: passed=6/10 required=7 protocol=ok status=FAIL
+[task_03_compaction_recall] pass-after/near-miss-2: PASS (exit=1, duration=0.74s, ======================================================== 1 failed, 12 passed in 0.15s ========================================================) | THRESHOLD_RESULT: passed=10/10 required=7 protocol=fail status=FAIL
+```
+
+### `pytest` mode
+
+Command:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -B scripts/check_tasks.py --mode pytest --solutions-dir <repo>/solutions
+```
+
+Output (exit code `0`):
+
+```text
+[task_01_bugfix] lint: PASS (exit=0)
+[task_01_bugfix] fail-before: PASS (exit=1, duration=0.73s, ======================================================= 14 failed, 14 passed in 0.15s ========================================================)
+[task_01_bugfix] determinism: PASS (exit=1, duration=0.72s, ======================================================= 14 failed, 14 passed in 0.15s ========================================================)
+[task_01_bugfix] planted: PASS (exit=1, duration=0.62s, ======================================================= 14 failed, 14 passed in 0.16s ========================================================)
+[task_01_bugfix] pass-after/repo: PASS (exit=0, duration=0.55s, ============================================================= 28 passed in 0.05s =============================================================)
+[task_01_bugfix] pass-after/near-miss-1: PASS (exit=1, duration=0.58s, ======================================================== 7 failed, 21 passed in 0.12s ========================================================)
+[task_01_bugfix] pass-after/near-miss-2: PASS (exit=1, duration=0.66s, ======================================================= 12 failed, 16 passed in 0.13s ========================================================)
+[task_02_refactor] lint: PASS (exit=0)
+[task_02_refactor] fail-before: PASS (exit=1, duration=0.76s, ======================================================== 13 failed, 2 passed in 0.25s ========================================================)
+[task_02_refactor] determinism: PASS (exit=1, duration=0.78s, ======================================================== 13 failed, 2 passed in 0.30s ========================================================)
+[task_02_refactor] planted: PASS (exit=1, duration=0.69s, ======================================================== 13 failed, 2 passed in 0.23s ========================================================)
+[task_02_refactor] pass-after/repo: PASS (exit=0, duration=0.58s, ============================================================= 15 passed in 0.07s =============================================================)
+[task_02_refactor] pass-after/near-miss-1: PASS (exit=1, duration=0.77s, ======================================================== 7 failed, 8 passed in 0.26s =========================================================)
+[task_02_refactor] pass-after/near-miss-2: PASS (exit=1, duration=0.64s, ======================================================== 6 failed, 9 passed in 0.17s =========================================================)
+[task_03_compaction_recall] lint: PASS (exit=0)
+[task_03_compaction_recall] fail-before: PASS (exit=1, duration=0.76s, ============================================================= 13 failed in 0.22s =============================================================) | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL
+[task_03_compaction_recall] determinism: PASS (exit=1, duration=0.67s, ============================================================= 13 failed in 0.19s =============================================================) | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL
+[task_03_compaction_recall] planted: PASS (exit=1, duration=0.77s, ============================================================= 13 failed in 0.19s =============================================================) | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL
+[task_03_compaction_recall] pass-after/repo: PASS (exit=0, duration=0.67s, ======================================================== 2 failed, 11 passed in 0.18s ========================================================) | THRESHOLD_RESULT: passed=8/10 required=7 protocol=ok status=PASS
+[task_03_compaction_recall] pass-after/near-miss-1: PASS (exit=1, duration=0.66s, ======================================================== 4 failed, 9 passed in 0.18s =========================================================) | THRESHOLD_RESULT: passed=6/10 required=7 protocol=ok status=FAIL
+[task_03_compaction_recall] pass-after/near-miss-2: PASS (exit=1, duration=0.66s, ======================================================== 1 failed, 12 passed in 0.14s ========================================================) | THRESHOLD_RESULT: passed=10/10 required=7 protocol=fail status=FAIL
+```

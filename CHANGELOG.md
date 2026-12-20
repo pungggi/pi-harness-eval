@@ -14,11 +14,18 @@ beyond the repository itself.
 - **CSV `compactions` column**: appended as the 16th column counting completed compactions (`compaction_end` events with `aborted: false` and a `result` object); the reader continues to tolerate 8-, 11-, 13-, and 15-column files.
 - **Summary uncertainty (Wilson interval and per-task lines)**: prints the 95% Wilson score interval inside the `Pass Rate` cell (`66.7 % [20.8, 93.9]`, keeping the column list unchanged) and one per-task range line below the table.
 - **Compaction requirement (`tasks/<task>/requirements.json`) and status `invalid`**: optional per-task `min_compactions` requirement. Normal runs below that count are recorded as `invalid` (not graded, counted like `failed`, skipped on resume) with a summary note reporting their count.
+- **Compaction and recall task (`tasks/task_03_compaction_recall`) with
+  threshold grading**: generates 14 sequential live operational dossiers using
+  fresh CSPRNG values and a salted SHA-256 journal, forces compaction through
+  task-level `agent-settings.json`, requires `min_compactions: 1` via
+  `requirements.json`, and grades 10 fact questions at `pass_threshold = 7`
+  alongside strict closed-book protocol checks. Why: tests whether a setup
+  preserves exact earlier tool output across compaction rather than only
+  summarizing it.
 
 ### Changed
 
 - **Default `--timeout` raised to 600 seconds** in both `eval_runner.py` and `.github/workflows/e2e.yml` so longer setups and compaction tasks have enough headroom.
-
 ## [0.1.0] - 2026-12-20
 
 First working version. A real run of `stock-pi` with `deepseek-v4.1-flash`

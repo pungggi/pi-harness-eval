@@ -11,12 +11,25 @@ leak or game the evaluation.
   a BOM, LF line endings, and must not start with `@` (because `pi` treats a
   leading `@` as a file path argument).
 - **`repo/`**: Starting workspace copied for the agent. Must contain only
-  Python 3.11+ standard-library code and data, plus a small visible
-  `unittest.TestCase` suite that passes unmodified so the bug cannot be read
-  from a failing visible test. Must not contain `.git`, `.pi/`, `AGENTS.md`,
+  Python 3.11+ standard-library code and data. Code-editing tasks include a
+  small visible `unittest.TestCase` suite that passes unmodified so the bug
+  cannot be read from a failing visible test. Recall tasks have no visible
+  tests under `repo/` because grading verifies live session output rather than
+  code edits. Must not contain `.git`, `.pi/`, `AGENTS.md`,
   `AGENTS.override.md`, `CLAUDE.md`, `__pycache__`, `.pytest_cache`, or `*.pyc`.
+- **`agent-settings.json`** (optional): UTF-8 JSON object without a BOM,
+  deep-merged over the setup's `settings.json` with task values winning. The
+  placeholder `{{EVAL_MODEL}}` is allowed only as the exact object key
+  `"eval/{{EVAL_MODEL}}"` so tasks can set per-model overrides such as
+  compaction thresholds.
+- **`requirements.json`** (optional): UTF-8 JSON object without a BOM declaring
+  run validity requirements. Currently supports `min_compactions` (integer
+  `>= 0`). Normal runs below this count are marked `status=invalid` and left
+  ungraded.
 - **`tests/`**: Hidden `pytest` suite (compatible with pytest 7.2 through 9.x).
-  `tests/pytest.ini` must exist with the single line `[pytest]`.
+  `tests/pytest.ini` must exist with section `[pytest]` only, containing either
+  no keys or only `pass_threshold = <k>` (a positive integer) for threshold
+  grading.
   `tests/conftest.py` must append `../repo` (or `../repo/src`) using
   `sys.path.append`, never `sys.path.insert(0, ...)`, so candidate code cannot
   shadow the standard library. Hidden tests import the candidate only through
@@ -42,7 +55,9 @@ leak or game the evaluation.
 
 ## Grading exit codes
 
-- **`0`**: All hidden tests passed.
+- **`0`**: All hidden tests passed, or for a threshold task with
+  `pass_threshold`, all protocol tests passed and at least `pass_threshold`
+  fact tests passed (`status=PASS` in the final `THRESHOLD_RESULT:` line).
 - **`1`**: Tests ran and at least one failed or errored, including collection
   errors (`--continue-on-collection-errors` keeps them at `1`). `fail-before` on
   the unmodified `repo/` must return `1` and report failing tests.
