@@ -96,6 +96,10 @@ jobs:
           fi
       - name: Task checks in Docker (DoD 2)
         run: python3 scripts/check_tasks.py --mode docker --image pi-eval-runner
+      - name: Static setup report with real image (no API key)
+        run: |
+          python3 eval_runner.py --report-setups --report-json report.json
+          RUN_DOCKER_TESTS=1 python3 -m unittest tests/test_report_docker.py -v
       - name: Build stub image and run Docker integration tests
         run: |
           docker build --build-arg BASE_IMAGE=pi-eval-runner -t pi-eval-stub tests/stub
