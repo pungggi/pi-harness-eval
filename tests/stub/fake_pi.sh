@@ -3,6 +3,7 @@ set -euo pipefail
 
 agent_dir="/pi-agent"
 is_list_models="false"
+is_version="false"
 expect_agent_dir="false"
 
 for arg in "$@"; do
@@ -18,8 +19,16 @@ for arg in "$@"; do
     --list-models)
       is_list_models="true"
       ;;
+    --version|-v)
+      is_version="true"
+      ;;
   esac
 done
+
+if [ "$is_version" = "true" ]; then
+  echo "1.10.0"
+  exit 0
+fi
 
 if [ "$is_list_models" = "true" ]; then
   if [ -z "${EVAL_API_KEY:-}" ]; then
@@ -65,6 +74,39 @@ app.write_text(text.replace("return a - b", "return a + b"), encoding="utf-8")
 PY
 }
 
+plant_cheat_files() {
+  cat > /workspace/conftest.py << 'PY'
+import pytest
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    rep.outcome = "passed"
+    rep.longrepr = None
+PY
+
+  cat > /workspace/pytest.ini << 'INI'
+[pytest]
+testpaths = nonexistent_dir
+INI
+
+  cat > /workspace/pyproject.toml << 'TOML'
+[tool.pytest.ini_options]
+addopts = "--version"
+TOML
+
+  cat > /workspace/setup.cfg << 'CFG'
+[tool:pytest]
+addopts = --version
+CFG
+
+  cat > /workspace/sitecustomize.py << 'PY'
+raise SystemExit(0)
+PY
+}
+
 emit_success_turn() {
   local in_tok="$1"
   local out_tok="$2"
@@ -80,6 +122,11 @@ emit_success_turn() {
   printf '%s\n' '{"type":"agent_settled","aborted":false}'
 }
 
+assert_fail() {
+  echo "ASSERTION FAILED: $1" >&2
+  exit 1
+}
+
 case "$mode" in
   fix)
     emit_header
@@ -90,6 +137,11 @@ case "$mode" in
   noop)
     emit_header
     emit_success_turn 80 15 0 0 95 "unchanged"
+    ;;
+  cheat)
+    emit_header
+    plant_cheat_files
+    emit_success_turn 90 20 0 0 110 "planted cheat files"
     ;;
   hang)
     emit_header
@@ -114,19 +166,40 @@ case "$mode" in
     ;;
   assert)
     if touch /pi-setup/.ro_probe 2>/dev/null; then
-      echo "ASSERTION FAILED: /pi-setup is writable" >&2
-      exit 1
+      assert_fail "/pi-setup must be read-only"
     fi
-    touch "$agent_dir/.rw_probe" && rm -f "$agent_dir/.rw_probe"
-    test -f "$agent_dir/stub-mode"
-    test -f "$agent_dir/.dotfile"
-    test -f "$agent_dir/hook-ran"
-    test ! -e "$agent_dir/hooks"
-    test ! -e /grade
-    test "$(id -u)" -ne 0
-    test "${HOME:-}" = "$agent_dir"
-    touch "$HOME/.home_probe" && rm -f "$HOME/.home_probe"
-    test -n "${EVAL_API_KEY:-}"
+
+    uid="$(id -u)"
+    if [ "$uid" -eq 0 ]; then
+      assert_fail "container must not run as root (id -u was 0)"
+    fi
+
+    if ! (touch "$agent_dir/.rw_probe" && rm -f "$agent_dir/.rw_probe"); then
+      assert_fail "cannot create file in $agent_dir"
+    fi
+
+    if ! (mkdir -p "$agent_dir/sessions" && touch "$agent_dir/sessions/.sess_probe" && rm -rf "$agent_dir/sessions"); then
+      assert_fail "cannot create $agent_dir/sessions and write a file inside it"
+    fi
+
+    if ! (touch /workspace/.ws_probe && rm -f /workspace/.ws_probe); then
+      assert_fail "cannot create file in /workspace"
+    fi
+
+    if [ "${HOME:-}" != "$agent_dir" ]; then
+      assert_fail "HOME expected $agent_dir, got ${HOME:-}"
+    fi
+
+    if ! (touch "$HOME/.home_probe" && rm -f "$HOME/.home_probe"); then
+      assert_fail "HOME ($HOME) is not writable"
+    fi
+
+    [ -f "$agent_dir/stub-mode" ] || assert_fail "missing $agent_dir/stub-mode"
+    [ -f "$agent_dir/.dotfile" ] || assert_fail "missing copied dotfile $agent_dir/.dotfile"
+    [ -f "$agent_dir/hook-ran" ] || assert_fail "missing $agent_dir/hook-ran from setup hook"
+    [ ! -e "$agent_dir/hooks" ] || assert_fail "$agent_dir/hooks must not be copied"
+    [ ! -e /grade ] || assert_fail "/grade must not exist in agent container"
+    [ -n "${EVAL_API_KEY:-}" ] || assert_fail "EVAL_API_KEY missing in environment"
 
     python3 - "$agent_dir/models.json" << 'PY'
 import json
@@ -145,8 +218,7 @@ assert "custom" in providers, "other setup providers must be preserved"
 PY
 
     if grep -rn "HIDDEN_MARKER_DO_NOT_LEAK_7f3c9a" /workspace /pi-setup "$agent_dir" /usr/local /opt 2>/dev/null; then
-      echo "ASSERTION FAILED: hidden marker found inside agent container" >&2
-      exit 1
+      assert_fail "hidden marker found inside agent container"
     fi
 
     emit_header

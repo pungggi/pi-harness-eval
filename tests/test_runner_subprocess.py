@@ -72,6 +72,10 @@ if sub == "run":
         if name_idx < len(args):
             cname = args[name_idx]
             (Path(pid_dir) / f"{cname}.pid").write_text(str(os.getpid()), encoding="utf-8")
+    if "--version" in args:
+        print("1.10.0")
+        sys.exit(0)
+
     if "--list-models" in args:
         if mode == "no_model":
             print("provider  model  context  max-out  thinking  images")
@@ -306,6 +310,8 @@ class RunnerSubprocessTests(unittest.TestCase):
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "EVAL_API_KEY": secret,
+                "EVAL_PRICE_INPUT": "1.0",
+                "EVAL_PRICE_OUTPUT": "2.0",
                 "FAKE_DOCKER_MODE": "agent_error_exit0",
                 "FAKE_DOCKER_LOG": str(docker_log),
             }
@@ -319,7 +325,7 @@ class RunnerSubprocessTests(unittest.TestCase):
             csv_text = (root / "results.csv").read_text(encoding="utf-8")
             self.assertNotIn(secret, csv_text)
             self.assertIn("stock-pi,sample_bugfix,1,true,", csv_text)
-            self.assertIn(",passed,20,5,125", csv_text)
+            self.assertIn(",passed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0", csv_text)
             self.assertIn("custom,sample_bugfix,1,false,", csv_text)
             self.assertIn(",error,", csv_text)
 
@@ -457,6 +463,19 @@ class RunnerSubprocessTests(unittest.TestCase):
                     fake_proc.kill.assert_called_once()
             finally:
                 os.chdir(orig_cwd)
+
+
+    def test_invalid_price_env_exits_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            proc = self._run_cli(
+                ["--dry-run", "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                root,
+                env_overrides={"EVAL_PRICE_INPUT": "-1.5"},
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("EVAL_PRICE_INPUT", proc.stderr)
 
 
 if __name__ == "__main__":

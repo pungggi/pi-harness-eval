@@ -100,6 +100,7 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 {
                     "stock-pi",
                     "setup-assert",
+                    "setup-cheat",
                     "setup-noop",
                     "setup-hang",
                     "setup-error",
@@ -108,8 +109,12 @@ class DockerStubIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(by_setup["stock-pi"]["status"], "passed")
             self.assertEqual(by_setup["stock-pi"]["passed"], "true")
+            self.assertEqual(by_setup["stock-pi"]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(by_setup["stock-pi"]["pi_version"], "1.10.0")
             self.assertEqual(by_setup["setup-assert"]["status"], "passed")
             self.assertEqual(by_setup["setup-assert"]["passed"], "true")
+            self.assertEqual(by_setup["setup-cheat"]["status"], "failed")
+            self.assertEqual(by_setup["setup-cheat"]["passed"], "false")
             self.assertEqual(by_setup["setup-noop"]["status"], "failed")
             self.assertEqual(by_setup["setup-noop"]["passed"], "false")
             self.assertEqual(by_setup["setup-hang"]["status"], "timeout")

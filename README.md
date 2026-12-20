@@ -66,7 +66,7 @@ python3 eval_runner.py --summary-only
 
 ## CSV columns
 
-The runner writes an 11-column CSV header once and appends one row per finished run:
+The runner writes a 15-column CSV header once and appends one row per finished run:
 
 - **`setup`**: Setup directory name.
 - **`task`**: Task directory name.
@@ -79,10 +79,25 @@ The runner writes an 11-column CSV header once and appends one row per finished 
 - **`cache_read_tokens`**: Sum of `usage.cacheRead` across finalized assistant messages. Cache hit rate is `cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)`.
 - **`cache_write_tokens`**: Sum of `usage.cacheWrite` across finalized assistant messages.
 - **`first_prompt_tokens`**: `input + cacheRead + cacheWrite` of the first assistant message reporting `totalTokens > 0`, isolating system prompt, tool schema, and setup overhead.
+- **`cost_input_usd`**: Input and cache spend in USD (10 decimals), or empty when prices are unset (never `0`, because unknown is not free).
+- **`cost_output_usd`**: Output spend in USD (10 decimals), or empty when prices are unset.
+- **`model`**: Exact `EVAL_MODEL` value used for the run.
+- **`pi_version`**: Output of `pi --version` inside the image, captured once during preflight (empty if preflight was skipped or failed).
+
+Use one `--results` file per `EVAL_MODEL`: the v1 resume key is `(setup, task, pass_num)` and does not include the model, so switching models requires a new results file.
+
+## Cost per Solve and pricing
+
+Costs are optional and configured via USD-per-1-million-token environment variables: `EVAL_PRICE_INPUT`, `EVAL_PRICE_OUTPUT`, `EVAL_PRICE_CACHE_READ`, and `EVAL_PRICE_CACHE_WRITE`. Leaving a variable unset or empty treats it as unset, while any invalid or negative value exits with code `2`.
+
+- **Method**: The runner computes costs strictly from its own token columns (`pi`'s `usage.cost` is ignored, and prices are never written into `models.json`).
+- **Formulas**: `cost_input_usd = (input_tokens * P_input + cache_read_tokens * P_cache_read + cache_write_tokens * P_cache_write) / 1e6` and `cost_output_usd = output_tokens * P_output / 1e6`.
+- **Cache fallback rule**: Cost is known only when both `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` are set. When known, any unset cache price falls back to `EVAL_PRICE_INPUT` because cached tokens never cost more than fresh input tokens.
+- **Cost per Solve**: Total spend across all completed runs (`passed`, `failed`, and `timeout`) divided by the number of `passed` runs, so failed and timed-out runs make it rise. It prints `n/a` when prices are unset, when any completed row has an empty cost, or when zero runs passed.
 
 ## Summary table
 
-At the end of a run (and under `--summary-only`), the runner prints a Markdown table sorted by Pass Rate descending, then Avg Time ascending, then Setup name:
+At the end of a run (and under `--summary-only`), the runner prints an 8-column Markdown table sorted by Pass Rate descending, then Avg Time ascending, then Setup name:
 
 - **`Setup`**: Setup directory name.
 - **`Pass Rate`**: `passed / completed runs` as a percentage to one decimal (`n/a` if zero completed runs).
@@ -91,6 +106,7 @@ At the end of a run (and under `--summary-only`), the runner prints a Markdown t
 - **`Timeouts`**: Count of `timeout` rows.
 - **`Avg Tokens`**: Mean `input_tokens + output_tokens` over completed runs.
 - **`Delta vs. stock-pi`**: Setup pass rate minus `stock-pi` pass rate in percentage points (`+16.7 pp`, `-16.7 pp`), `baseline` for `stock-pi`, or `n/a` when `stock-pi` has no completed runs.
+- **`Cost per Solve`**: Total spend across completed runs divided by `passed` runs formatted as `$0.0123`, or `n/a` when cost is unknown or nothing passed.
 
 ## Statuses and resume rules
 
@@ -107,7 +123,7 @@ Inside the container, `docker/eval-agent.sh` launches `pi` with these exact flag
 exec pi -p --mode json --offline --no-session --agent-dir /pi-agent --model "eval/${EVAL_MODEL}" [--thinking <level>] -- <prompt>
 ```
 
-Using `--offline` prevents network calls to `pi.dev` and eliminates catalog drift between runs. Using `--no-session` avoids writing session history, while `HOME=/pi-agent` and a writable `/pi-agent` satisfy `pi`'s startup writes (`auth.json` and `models-store.json`).
+Using `--offline` prevents network calls to `pi.dev` and eliminates catalog drift between runs. Using `--no-session` avoids writing session history, while `HOME=/pi-agent` and a writable `/pi-agent` satisfy `pi`'s startup writes (`auth.json` and `models-store.json`). Because `pi` never calls `os.userInfo()` and reads `HOME` from the environment, running with the host `--user <uid>:<gid>` works even when the uid has no `/etc/passwd` entry inside the container.
 
 `stock-pi` is the baseline setup: `pi` at `PI_VERSION` (`1.10.0`) with no packages, no extensions, no skills, no context files, default settings, and only the runner-generated `models.json` in `/pi-agent`.
 
@@ -115,7 +131,7 @@ Using `--offline` prevents network calls to `pi.dev` and eliminates catalog drif
 
 Each subdirectory under `setups/` mirrors `~/.pi/agent` (`settings.json`, `keybindings.json`, `mcp.json`, `models.json`, `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `extensions/`, `skills/`, `prompts/`, `themes/`). Never commit `auth.json`, session files, `npm/`, or `tmp/` into a setup.
 
-- **Setup hook**: If `setups/<name>/hooks/setup.sh` exists, it runs before the agent in a separate untimed container with `/pi-setup` mounted read-only, `/pi-agent` mounted read-write, and without `EVAL_API_KEY`. Because the agent runs `--offline`, any npm or git packages must be pre-installed by this hook.
+- **Setup hook**: If `setups/<name>/hooks/setup.sh` exists, it runs before the agent in a separate untimed container with `/pi-setup` mounted read-only, `/pi-agent` mounted read-write, and without `EVAL_API_KEY`. User-level npm packages install into `<agent-dir>/npm`, and `--offline` still loads an installed pinned package (`dist/core/package-manager.js` only skips installs and update checks). Use `pi --agent-dir /pi-agent update` in `hooks/setup.sh` and pin exact package versions in `settings.json` for reproducibility.
 - **`models.json` merge**: The runner generates the `eval` provider with `apiKey: "$EVAL_API_KEY"` and overwrites any `eval` provider in a setup's `models.json`, while keeping the setup's other providers and `modelOverrides`. Invalid JSON exits with code `2`.
 - **Security note**: The agent container runs with `EVAL_API_KEY` in its environment so `pi` can authenticate requests. Only run setups whose extensions, hooks, and skills you trust.
 
@@ -147,5 +163,11 @@ Other coding-agent harnesses can also serve as baselines alongside `stock-pi`.
 ## Limitations
 
 - **No local Docker on Windows dev host**: Image builds, `shellcheck`, and Docker integration checks are verified in GitHub Actions on `ubuntu-24.04`.
-- **Prompt and tool-call cost**: v1 reports token counts and cache read/write counts rather than USD cost per solve.
+- **Optional pricing input**: Cost tracking requires `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` in the environment; otherwise `Cost per Solve` reports `n/a`.
 - **No per-run token cap**: Runs are bounded by wall-clock `--timeout` rather than a hard token budget.
+
+## Further reading
+
+- **HarnessTax** ([arXiv:2612.05657](https://arxiv.org/abs/2612.05657), tool: [harnesstax.github.io](https://harnesstax.github.io/)): Across 7 models and three harnesses on SWE-bench Lite and Terminal-Bench 2.0, harness choice barely moves success rates but swings cost by up to about 5x, with Pi consistently cost-effective.
+- **Freehand** ([arXiv:2612.02442](https://arxiv.org/abs/2612.02442)): Frontier models do best with minimal harnesses.
+- **Better Harnesses, Smaller Models** ([arXiv:2607.08938](https://arxiv.org/abs/2607.08938)): Weaker models gain from an adapted harness.

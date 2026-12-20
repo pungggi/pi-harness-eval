@@ -7,6 +7,7 @@ import argparse
 import csv
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 import uuid
 
 DEFAULT_BASE_URL = "https://api.cheapestinference.com/v1"
@@ -45,7 +46,13 @@ CSV_COLUMNS = [
     "cache_read_tokens",
     "cache_write_tokens",
     "first_prompt_tokens",
+    "cost_input_usd",
+    "cost_output_usd",
+    "model",
+    "pi_version",
 ]
+CSV_COLUMNS_13 = CSV_COLUMNS[:13]
+CSV_COLUMNS_11 = CSV_COLUMNS[:11]
 LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
 
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout"})
@@ -66,6 +73,16 @@ class RunSpec:
 
 
 @dataclass(frozen=True)
+class PricingConfig:
+    """Optional token pricing in USD per 1 million tokens."""
+
+    input_per_million: float
+    output_per_million: float
+    cache_read_per_million: float
+    cache_write_per_million: float
+
+
+@dataclass(frozen=True)
 class ResultRow:
     """One recorded evaluation result row."""
 
@@ -80,6 +97,10 @@ class ResultRow:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     first_prompt_tokens: int = 0
+    cost_input_usd: Optional[float] = None
+    cost_output_usd: Optional[float] = None
+    model: str = ""
+    pi_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -107,6 +128,8 @@ class SetupStats:
     timeout_runs: int
     total_duration: float
     total_tokens: int
+    total_cost_usd: float = 0.0
+    has_missing_cost: bool = False
 
     @property
     def pass_rate(self) -> Optional[float]:
@@ -125,6 +148,78 @@ class SetupStats:
         if self.completed_runs == 0:
             return None
         return self.total_tokens / self.completed_runs
+
+    @property
+    def cost_per_solve(self) -> Optional[float]:
+        if (
+            self.completed_runs == 0
+            or self.passed_runs == 0
+            or self.has_missing_cost
+        ):
+            return None
+        return self.total_cost_usd / self.passed_runs
+
+
+def parse_optional_price(name: str, raw: Optional[str]) -> Optional[float]:
+    """Parse an optional non-negative finite USD-per-1M-tokens env var."""
+    if raw is None or raw.strip() == "":
+        return None
+    stripped = raw.strip()
+    try:
+        value = float(stripped)
+    except ValueError as exc:
+        raise ConfigError(
+            f"{name} must be a non-negative finite number, got {raw!r}"
+        ) from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ConfigError(
+            f"{name} must be a non-negative finite number, got {raw!r}"
+        )
+    return value
+
+
+def load_pricing_from_env(
+    environ: Optional[Mapping[str, str]] = None,
+) -> Optional[PricingConfig]:
+    """Load optional EVAL_PRICE_* config; return None unless input and output are set."""
+    env = os.environ if environ is None else environ
+    p_input = parse_optional_price("EVAL_PRICE_INPUT", env.get("EVAL_PRICE_INPUT"))
+    p_output = parse_optional_price("EVAL_PRICE_OUTPUT", env.get("EVAL_PRICE_OUTPUT"))
+    p_cache_read = parse_optional_price(
+        "EVAL_PRICE_CACHE_READ", env.get("EVAL_PRICE_CACHE_READ")
+    )
+    p_cache_write = parse_optional_price(
+        "EVAL_PRICE_CACHE_WRITE", env.get("EVAL_PRICE_CACHE_WRITE")
+    )
+
+    if p_input is None or p_output is None:
+        return None
+
+    return PricingConfig(
+        input_per_million=p_input,
+        output_per_million=p_output,
+        cache_read_per_million=p_input if p_cache_read is None else p_cache_read,
+        cache_write_per_million=p_input if p_cache_write is None else p_cache_write,
+    )
+
+
+def compute_run_costs(
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    pricing: Optional[PricingConfig],
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute (cost_input_usd, cost_output_usd) from runner token counts."""
+    if pricing is None:
+        return None, None
+    cost_input = (
+        input_tokens * pricing.input_per_million
+        + cache_read_tokens * pricing.cache_read_per_million
+        + cache_write_tokens * pricing.cache_write_per_million
+    ) / 1_000_000.0
+    cost_output = (output_tokens * pricing.output_per_million) / 1_000_000.0
+    return cost_input, cost_output
 
 
 def scrub_secret(text: str, secret: Optional[str]) -> str:
@@ -412,7 +507,7 @@ def build_plan(setups: list[str], tasks: list[str], passes: int) -> list[RunSpec
 
 
 def _parse_csv_row(fields: list[str]) -> ResultRow:
-    if len(fields) not in (8, 11):
+    if len(fields) not in (8, 11, 13, 15):
         raise ValueError(f"Unexpected column count {len(fields)}")
 
     setup = fields[0]
@@ -435,7 +530,7 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
     if status not in VALID_STATUSES:
         raise ValueError(f"Invalid status: {status}")
 
-    if len(fields) == 11:
+    if len(fields) >= 11:
         cache_read_tokens = int(fields[8])
         cache_write_tokens = int(fields[9])
         first_prompt_tokens = int(fields[10])
@@ -443,6 +538,31 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         cache_read_tokens = 0
         cache_write_tokens = 0
         first_prompt_tokens = 0
+
+    cost_input_usd: Optional[float] = None
+    cost_output_usd: Optional[float] = None
+    if len(fields) >= 13:
+        ci_raw = fields[11].strip()
+        co_raw = fields[12].strip()
+        if ci_raw == "" and co_raw == "":
+            pass
+        elif ci_raw == "" or co_raw == "":
+            raise ValueError(
+                "cost_input_usd and cost_output_usd must both be empty or both set"
+            )
+        else:
+            cost_input_usd = float(ci_raw)
+            cost_output_usd = float(co_raw)
+            if (
+                not math.isfinite(cost_input_usd)
+                or cost_input_usd < 0.0
+                or not math.isfinite(cost_output_usd)
+                or cost_output_usd < 0.0
+            ):
+                raise ValueError("cost_input_usd and cost_output_usd must be non-negative finite numbers")
+
+    model = fields[13] if len(fields) == 15 else ""
+    pi_version = fields[14] if len(fields) == 15 else ""
 
     return ResultRow(
         setup=setup,
@@ -456,6 +576,10 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         cache_read_tokens=cache_read_tokens,
         cache_write_tokens=cache_write_tokens,
         first_prompt_tokens=first_prompt_tokens,
+        cost_input_usd=cost_input_usd,
+        cost_output_usd=cost_output_usd,
+        model=model,
+        pi_version=pi_version,
     )
 
 
@@ -482,7 +606,7 @@ def _read_results_with_status(
 
     start_idx = 0
     first_row = parsed_csv[0]
-    if first_row == CSV_COLUMNS or first_row == LEGACY_CSV_COLUMNS:
+    if first_row in (CSV_COLUMNS, CSV_COLUMNS_13, CSV_COLUMNS_11, LEGACY_CSV_COLUMNS):
         start_idx = 1
     elif first_row and first_row[0] == "setup" and first_row[1:3] == ["task", "pass_num"]:
         raise ConfigError(f"Unsupported CSV header in {results_path}: {first_row}")
@@ -515,27 +639,37 @@ def _read_results_with_status(
     return rows, completed_keys, had_torn_last_line
 
 
-def rewrite_clean_results(results_path: Path, rows: Sequence[ResultRow]) -> None:
+def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
+    cost_in = "" if row.cost_input_usd is None else f"{row.cost_input_usd:.10f}"
+    cost_out = "" if row.cost_output_usd is None else f"{row.cost_output_usd:.10f}"
+    return [
+        scrub_secret(row.setup, secret),
+        scrub_secret(row.task, secret),
+        str(row.pass_num),
+        "true" if row.passed else "false",
+        f"{row.duration_sec:.1f}",
+        str(row.input_tokens),
+        str(row.output_tokens),
+        row.status,
+        str(row.cache_read_tokens),
+        str(row.cache_write_tokens),
+        str(row.first_prompt_tokens),
+        cost_in,
+        cost_out,
+        scrub_secret(row.model, secret),
+        scrub_secret(row.pi_version, secret),
+    ]
+
+
+def rewrite_clean_results(
+    results_path: Path, rows: Sequence[ResultRow], secret: Optional[str] = None
+) -> None:
     """Rewrite results CSV cleanly after dropping a torn trailing line."""
     with results_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(CSV_COLUMNS)
         for row in rows:
-            writer.writerow(
-                [
-                    row.setup,
-                    row.task,
-                    str(row.pass_num),
-                    "true" if row.passed else "false",
-                    f"{row.duration_sec:.1f}",
-                    str(row.input_tokens),
-                    str(row.output_tokens),
-                    row.status,
-                    str(row.cache_read_tokens),
-                    str(row.cache_write_tokens),
-                    str(row.first_prompt_tokens),
-                ]
-            )
+            writer.writerow(_format_csv_row(row, secret))
         handle.flush()
         os.fsync(handle.fileno())
 
@@ -561,21 +695,7 @@ def append_result_row(
         writer = csv.writer(handle, lineterminator="\n")
         if needs_header:
             writer.writerow(CSV_COLUMNS)
-        writer.writerow(
-            [
-                scrub_secret(row.setup, secret),
-                scrub_secret(row.task, secret),
-                str(row.pass_num),
-                "true" if row.passed else "false",
-                f"{row.duration_sec:.1f}",
-                str(row.input_tokens),
-                str(row.output_tokens),
-                row.status,
-                str(row.cache_read_tokens),
-                str(row.cache_write_tokens),
-                str(row.first_prompt_tokens),
-            ]
-        )
+        writer.writerow(_format_csv_row(row, secret))
         handle.flush()
         os.fsync(handle.fileno())
 
@@ -727,6 +847,8 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
                 "timeout_runs": 0,
                 "total_duration": 0.0,
                 "total_tokens": 0,
+                "total_cost_usd": 0.0,
+                "has_missing_cost": False,
             },
         )
         if row.status in COMPLETED_STATUSES:
@@ -737,6 +859,10 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
                 bucket["timeout_runs"] += 1
             bucket["total_duration"] += row.duration_sec
             bucket["total_tokens"] += row.input_tokens + row.output_tokens
+            if row.cost_input_usd is None or row.cost_output_usd is None:
+                bucket["has_missing_cost"] = True
+            else:
+                bucket["total_cost_usd"] += row.cost_input_usd + row.cost_output_usd
         elif row.status == "error":
             error_rows.append(row)
 
@@ -748,6 +874,8 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             timeout_runs=data["timeout_runs"],
             total_duration=data["total_duration"],
             total_tokens=data["total_tokens"],
+            total_cost_usd=data["total_cost_usd"],
+            has_missing_cost=data["has_missing_cost"],
         )
         for setup, data in stats_map.items()
     ]
@@ -763,8 +891,8 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
     sorted_stats = sorted(all_stats, key=sort_key)
 
     lines = [
-        "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi | Cost per Solve |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     for item in sorted_stats:
@@ -787,9 +915,15 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             else:
                 delta_str = f"{item.pass_rate - stock_rate:+.1f} pp"
 
+        cost_str = (
+            f"${item.cost_per_solve:.4f}"
+            if item.cost_per_solve is not None
+            else "n/a"
+        )
+
         lines.append(
             f"| {item.setup} | {pass_rate_str} | {item.completed_runs} | "
-            f"{avg_time_str} | {item.timeout_runs} | {avg_tokens_str} | {delta_str} |"
+            f"{avg_time_str} | {item.timeout_runs} | {avg_tokens_str} | {delta_str} | {cost_str} |"
         )
 
     if error_rows:
@@ -974,14 +1108,40 @@ def parse_list_models_output(output: str, model_id: str) -> bool:
     return False
 
 
+def capture_pi_version(image: str) -> str:
+    """Capture 'pi --version' inside the image; return '' if the call fails."""
+    cname = f"pi-eval-ver-{uuid.uuid4().hex[:8]}"
+    try:
+        proc = subprocess.run(
+            [_docker_bin(), "run", "--rm", "--name", cname, image, "pi", "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        docker_kill_container(cname)
+        return ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
 def run_preflight(
     image: str,
     base_url: str,
     model_id: str,
     template_path: Optional[Path],
     api_key: str,
-) -> None:
-    """Verify Docker daemon, image, absence of running eval containers, and model."""
+) -> str:
+    """Verify Docker daemon, image, absence of running eval containers, and model.
+
+    Returns the stripped output of ``pi --version`` inside the image, or ``""``
+    if the version check fails.
+    """
     try:
         info_proc = subprocess.run(
             [_docker_bin(), "info"],
@@ -1082,6 +1242,8 @@ def run_preflight(
             raise ConfigError(
                 f"Preflight check failed: eval/{model_id} not listed by pi --list-models eval.\n{combined}"
             )
+
+    return capture_pi_version(image)
 
 
 class ActiveContainerTracker:
@@ -1208,6 +1370,8 @@ def execute_single_run(
     keep_workdirs: bool,
     api_key: str,
     tracker: ActiveContainerTracker,
+    pricing: Optional[PricingConfig] = None,
+    pi_version: str = "",
 ) -> ResultRow:
     """Execute hook (if present), agent container, and grading container for one run."""
     setup_dir = setups_dir / spec.setup
@@ -1263,6 +1427,7 @@ def execute_single_run(
                     f"Setup hook failed with exit code {hook_rc}; see {hook_err_log.name}\n",
                     encoding="utf-8",
                 )
+                hook_ci, hook_co = compute_run_costs(0, 0, 0, 0, pricing)
                 return ResultRow(
                     setup=spec.setup,
                     task=spec.task,
@@ -1272,6 +1437,10 @@ def execute_single_run(
                     input_tokens=0,
                     output_tokens=0,
                     status="error",
+                    cost_input_usd=hook_ci,
+                    cost_output_usd=hook_co,
+                    model=model_id,
+                    pi_version=pi_version,
                 )
 
         agent_name = make_container_name("agent", spec.setup, spec.task, spec.pass_num)
@@ -1297,6 +1466,13 @@ def execute_single_run(
         )
 
         usage = parse_jsonl_events(stdout_lines)
+        cost_in, cost_out = compute_run_costs(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            pricing,
+        )
         agent_failure_status = classify_agent_outcome(
             agent_timed_out, agent_rc, usage
         )
@@ -1313,6 +1489,10 @@ def execute_single_run(
                 cache_read_tokens=usage.cache_read_tokens,
                 cache_write_tokens=usage.cache_write_tokens,
                 first_prompt_tokens=usage.first_prompt_tokens,
+                cost_input_usd=cost_in,
+                cost_output_usd=cost_out,
+                model=model_id,
+                pi_version=pi_version,
             )
 
         grade_dir.mkdir(parents=True, exist_ok=True)
@@ -1357,6 +1537,10 @@ def execute_single_run(
             cache_read_tokens=usage.cache_read_tokens,
             cache_write_tokens=usage.cache_write_tokens,
             first_prompt_tokens=usage.first_prompt_tokens,
+            cost_input_usd=cost_in,
+            cost_output_usd=cost_out,
+            model=model_id,
+            pi_version=pi_version,
         )
     finally:
         if keep_workdirs:
@@ -1553,6 +1737,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(format_summary(existing_rows))
             return 0
 
+        pricing = load_pricing_from_env()
         setup_filter = parse_filter_arg(args.setups)
         task_filter = parse_filter_arg(args.tasks)
         setups = discover_setups(args.setups_dir, setup_filter)
@@ -1599,7 +1784,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(format_summary(existing_rows))
             return 0
 
-        run_preflight(
+        pi_version = run_preflight(
             image=args.image,
             base_url=base_url,
             model_id=model_id,
@@ -1608,7 +1793,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
         if had_torn_last_line:
-            rewrite_clean_results(args.results, existing_rows)
+            rewrite_clean_results(args.results, existing_rows, secret=api_key)
 
         tracker = ActiveContainerTracker()
         prev_sigterm = None
@@ -1639,6 +1824,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     keep_workdirs=args.keep_workdirs,
                     api_key=api_key,
                     tracker=tracker,
+                    pricing=pricing,
+                    pi_version=pi_version,
                 )
                 append_result_row(args.results, row, secret=api_key)
                 existing_rows.append(row)

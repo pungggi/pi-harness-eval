@@ -23,6 +23,26 @@ on:
         required: true
         default: "300"
         type: string
+      price_input:
+        description: Optional input token price in USD per 1M tokens
+        required: false
+        default: ""
+        type: string
+      price_output:
+        description: Optional output token price in USD per 1M tokens
+        required: false
+        default: ""
+        type: string
+      price_cache_read:
+        description: Optional cache read price in USD per 1M tokens
+        required: false
+        default: ""
+        type: string
+      price_cache_write:
+        description: Optional cache write price in USD per 1M tokens
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -51,6 +71,10 @@ jobs:
       - name: Run evaluation
         env:
           EVAL_API_KEY: ${{ secrets.EVAL_API_KEY }}
+          EVAL_PRICE_INPUT: ${{ inputs.price_input }}
+          EVAL_PRICE_OUTPUT: ${{ inputs.price_output }}
+          EVAL_PRICE_CACHE_READ: ${{ inputs.price_cache_read }}
+          EVAL_PRICE_CACHE_WRITE: ${{ inputs.price_cache_write }}
           INPUT_SETUPS: ${{ inputs.setups }}
           INPUT_TASKS: ${{ inputs.tasks }}
           INPUT_PASSES: ${{ inputs.passes }}

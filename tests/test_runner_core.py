@@ -111,12 +111,56 @@ class CsvAndResumeTests(unittest.TestCase):
             self.assertEqual(lines[0].split(","), eval_runner.CSV_COLUMNS)
             self.assertEqual(
                 lines[1],
-                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160",
+                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160,,,,",
             )
             self.assertEqual(
                 lines[2],
-                "custom,task_01,1,false,5.0,40,5,failed,0,0,40",
+                "custom,task_01,1,false,5.0,40,5,failed,0,0,40,,,,",
             )
+
+    def test_csv_supports_11_and_13_column_legacy_rows_and_15_column_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            content = "\n".join(
+                [
+                    ",".join(eval_runner.CSV_COLUMNS_13),
+                    "s1,t1,1,true,1.0,10,5,passed,2,1,13",
+                    "s2,t1,1,true,2.0,20,5,passed,0,0,20,0.0010000000,0.0020000000",
+                ]
+            )
+            csv_path.write_text(content + "\n", encoding="utf-8")
+            rows, completed = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows), 2)
+            self.assertIsNone(rows[0].cost_input_usd)
+            self.assertEqual(rows[0].model, "")
+            self.assertAlmostEqual(rows[1].cost_input_usd or 0.0, 0.001)
+            self.assertAlmostEqual(rows[1].cost_output_usd or 0.0, 0.002)
+            self.assertEqual(rows[1].pi_version, "")
+            self.assertIn(("s2", "t1", 1), completed)
+
+            r15 = eval_runner.ResultRow(
+                "s3",
+                "t1",
+                1,
+                True,
+                3.0,
+                1000,
+                500,
+                "passed",
+                200,
+                100,
+                1300,
+                0.00025,
+                0.0005,
+                "deepseek-v4.1-flash",
+                "1.10.0",
+            )
+            eval_runner.append_result_row(csv_path, r15)
+            rows2, _ = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows2), 3)
+            self.assertEqual(rows2[2].model, "deepseek-v4.1-flash")
+            self.assertEqual(rows2[2].pi_version, "1.10.0")
+            self.assertAlmostEqual(rows2[2].cost_input_usd or 0.0, 0.00025)
 
     def test_resume_keys_completed_vs_error_duplicates_legacy_and_torn_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,13 +225,13 @@ class SummaryTableTests(unittest.TestCase):
         lines = table.splitlines()
         self.assertEqual(
             lines[0],
-            "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi |",
+            "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi | Cost per Solve |",
         )
         # fast-setup (100%, 6.0s), tie-a (100%, 8.0s), tie-b (100%, 8.0s), stock-pi (33.3%, 110.0s)
-        self.assertIn("| fast-setup | 100.0% | 2 | 6.0s | 0 | 125 | +66.7 pp |", lines[2])
-        self.assertIn("| tie-a | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp |", lines[3])
-        self.assertIn("| tie-b | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp |", lines[4])
-        self.assertIn("| stock-pi | 33.3% | 3 | 110.0s | 1 | 167 | baseline |", lines[5])
+        self.assertIn("| fast-setup | 100.0% | 2 | 6.0s | 0 | 125 | +66.7 pp | n/a |", lines[2])
+        self.assertIn("| tie-a | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[3])
+        self.assertIn("| tie-b | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[4])
+        self.assertIn("| stock-pi | 33.3% | 3 | 110.0s | 1 | 167 | baseline | n/a |", lines[5])
         self.assertIn("Excluded 1 error row(s): fast-setup/t1#pass3.", table)
 
     def test_summary_without_stock_pi_shows_na(self) -> None:
@@ -195,7 +239,24 @@ class SummaryTableTests(unittest.TestCase):
             eval_runner.ResultRow("custom", "t1", 1, True, 4.0, 50, 10, "passed"),
         ]
         table = eval_runner.format_summary(rows)
-        self.assertIn("| custom | 100.0% | 1 | 4.0s | 0 | 60 | n/a |", table)
+        self.assertIn("| custom | 100.0% | 1 | 4.0s | 0 | 60 | n/a | n/a |", table)
+
+    def test_summary_cost_per_solve_and_na_rules(self) -> None:
+        rows = [
+            # stock-pi: 1 passed + 1 failed + 1 timeout => total cost 0.0300 / 1 solve = $0.0300
+            eval_runner.ResultRow("stock-pi", "t1", 1, True, 10.0, 100, 50, "passed", 0, 0, 100, 0.005, 0.005),
+            eval_runner.ResultRow("stock-pi", "t1", 2, False, 10.0, 100, 50, "failed", 0, 0, 100, 0.005, 0.005),
+            eval_runner.ResultRow("stock-pi", "t1", 3, False, 300.0, 100, 0, "timeout", 0, 0, 100, 0.010, 0.0),
+            # mixed-missing: one completed row has empty cost => n/a
+            eval_runner.ResultRow("mixed-missing", "t1", 1, True, 5.0, 50, 10, "passed", 0, 0, 50, 0.01, 0.01),
+            eval_runner.ResultRow("mixed-missing", "t1", 2, False, 5.0, 50, 10, "failed", 0, 0, 50, None, None),
+            # zero-solves: all failed with known costs => n/a
+            eval_runner.ResultRow("zero-solves", "t1", 1, False, 5.0, 50, 10, "failed", 0, 0, 50, 0.01, 0.01),
+        ]
+        table = eval_runner.format_summary(rows)
+        self.assertIn("| mixed-missing | 50.0% | 2 | 5.0s | 0 | 60 | +16.7 pp | n/a |", table)
+        self.assertIn("| stock-pi | 33.3% | 3 | 106.7s | 1 | 133 | baseline | $0.0300 |", table)
+        self.assertIn("| zero-solves | 0.0% | 1 | 5.0s | 0 | 60 | -33.3 pp | n/a |", table)
 
 
 class JsonlUsageAndStatusTests(unittest.TestCase):
@@ -403,6 +464,58 @@ class ModelsJsonAndSecurityTests(unittest.TestCase):
         self.assertTrue(n1.startswith("pi-eval-"))
         self.assertNotEqual(n1, n2)
         self.assertRegex(n1, r"^pi-eval-[a-z0-9_-]+$")
+
+
+class PricingAndVersionTests(unittest.TestCase):
+    def test_pricing_unset_or_partial_returns_none(self) -> None:
+        self.assertIsNone(eval_runner.load_pricing_from_env({}))
+        self.assertIsNone(eval_runner.load_pricing_from_env({"EVAL_PRICE_INPUT": "0.5"}))
+        self.assertIsNone(eval_runner.load_pricing_from_env({"EVAL_PRICE_OUTPUT": "1.0"}))
+        self.assertEqual(
+            eval_runner.compute_run_costs(1000, 500, 200, 100, None),
+            (None, None),
+        )
+
+    def test_pricing_cache_fallback_and_computation(self) -> None:
+        pricing = eval_runner.load_pricing_from_env(
+            {
+                "EVAL_PRICE_INPUT": "0.50",
+                "EVAL_PRICE_OUTPUT": "2.00",
+                "EVAL_PRICE_CACHE_READ": "0.10",
+                "EVAL_PRICE_CACHE_WRITE": "",
+            }
+        )
+        assert pricing is not None
+        self.assertEqual(pricing.cache_read_per_million, 0.10)
+        self.assertEqual(pricing.cache_write_per_million, 0.50)
+
+        cost_in, cost_out = eval_runner.compute_run_costs(
+            input_tokens=1_000_000,
+            output_tokens=500_000,
+            cache_read_tokens=2_000_000,
+            cache_write_tokens=100_000,
+            pricing=pricing,
+        )
+        # input: 1*0.50 + 2*0.10 + 0.1*0.50 = 0.75; output: 0.5*2.00 = 1.00
+        self.assertAlmostEqual(cost_in or 0.0, 0.75)
+        self.assertAlmostEqual(cost_out or 0.0, 1.00)
+
+    def test_invalid_price_raises_config_error(self) -> None:
+        for bad in ("-0.1", "nan", "inf", "-inf", "free"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(eval_runner.ConfigError):
+                    eval_runner.load_pricing_from_env({"EVAL_PRICE_INPUT": bad})
+
+    def test_capture_pi_version_success_and_failure(self) -> None:
+        with mock.patch("eval_runner.subprocess.run") as mock_run:
+            mock_run.return_value = mock.MagicMock(returncode=0, stdout="1.10.0\n")
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "1.10.0")
+
+            mock_run.return_value = mock.MagicMock(returncode=1, stdout="err")
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
+
+            mock_run.side_effect = OSError("missing docker")
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
 
 
 if __name__ == "__main__":

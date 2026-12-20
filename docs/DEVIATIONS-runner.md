@@ -43,3 +43,25 @@ Additions and adjustments discovered while implementing `feat/runner` against
   (`--dry-run`) plus `e2e.yml` (`setups: stock-pi`) require `setups/stock-pi/`
   to exist once wave 1 branches merge.
 - **Evidence**: `docs/PLAN.md` sections 3.1 and 3.9.
+
+## R-D5: Cost per Solve, 15-column CSV, and 8-column summary table (D11 + Addendum 2)
+
+- **What**: Appended `cost_input_usd`, `cost_output_usd`, `model`, and
+  `pi_version` to `results.csv` (now 15 columns, reading 8/11/13/15 columns),
+  and added `Cost per Solve` as the 8th column of the summary table (`PLAN.md`
+  section 3.6 originally listed 7 columns).
+- **Why**: Owner decisions (Addendum 1 D11 and Addendum 2 of 2026-12-20) add
+  reproducible runner-computed USD spend and model/`pi --version` provenance.
+- **Evidence**: Orchestrator Addendums 1 and 2 (`id=01a294e7-8a6b-79ec-aa4f-413eb42bf3b1`,
+  `id=01a294e8-a743-73e9-bfca-72ebf590ea8d`).
+
+## R-D6: Hardened hidden pytest config invocation in fixture tasks
+
+- **What**: Fixture `test_hidden.sh` runs `python3 -I -B -m pytest -c
+  tests/pytest.ini --rootdir=. -p no:cacheprovider tests` with a minimal
+  `tests/pytest.ini`.
+- **Why**: Prevents candidate-planted `conftest.py`, `pytest.ini`,
+  `pyproject.toml`, `setup.cfg`, or `sitecustomize.py` under `repo/` from
+  altering pytest discovery, options, or outcomes.
+- **Evidence**: Orchestrator Addendum 1 item 2 (manager review flag on D4).
+
