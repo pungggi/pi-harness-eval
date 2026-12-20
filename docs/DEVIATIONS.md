@@ -10,7 +10,7 @@ Additions made by the implementation branches are merged here in wave 2.
   `PI_PACKAGE`.
 - **Why**: the spec names `@mariozechner/pi-coding-agent`, a different line
   (latest 0.73.1) that would not load the owner's extensions.
-- **Evidence**: owner's installed pi 1.10.0 (`pi --version`), manager brief
+- **Evidence**: owner's installed pi 1.10.0 (`pi --version`), project brief
   section 2.
 
 ## D2: Endpoint configuration
@@ -29,7 +29,7 @@ Additions made by the implementation branches are merged here in wave 2.
   only `prompt.txt`, `repo/` and `test_hidden.sh`.
 - **Why**: the agent container only sees a copy of `repo/`, so tests inside it
   would leak.
-- **Evidence**: manager brief section 2 ("Hidden tests stay hidden").
+- **Evidence**: project brief section 2 ("Hidden tests stay hidden").
 
 ## D4: Grading from a staging directory
 
@@ -39,7 +39,7 @@ Additions made by the implementation branches are merged here in wave 2.
   the only argument is the hidden tests directory.
 - **Why**: pytest must not read configuration or `conftest.py` files planted by
   the candidate, and the read-only mount must stay clean.
-- **Evidence**: review focus "no trivial cheat passes the tests"; manager review
+- **Evidence**: review focus "no trivial cheat passes the tests"; review
   flag of 2026-12-20 (isolated mode ignores `PYTHONPATH`); `scripts/check_tasks.py`
   grades a planted `conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`,
   `tox.ini` and `sitecustomize.py` and gets the same result as the plain run
@@ -59,7 +59,7 @@ Additions made by the implementation branches are merged here in wave 2.
   `--thinking`, `--models-template`, `--keep-workdirs`.
 - **Why**: the e2e workflow needs subset filters; DoD 3 asks for a dry run; the
   stub integration test needs another image.
-- **Evidence**: manager brief section 3. Spec flags and defaults are unchanged.
+- **Evidence**: project brief section 3. Spec flags and defaults are unchanged.
 
 ## D7: Appended CSV columns
 
@@ -69,7 +69,7 @@ Additions made by the implementation branches are merged here in wave 2.
 - **Why**: cache rate and prompt overhead come free from the events and answer
   the owner's harness-challenge thread; cost per solve is an owner decision
   (D11); model and pi version make a results file self-describing.
-- **Evidence**: manager message of 2026-12-20 (appended columns may be adopted
+- **Evidence**: project decision of 2026-12-20 (appended columns may be adopted
   directly); owner decisions of 2026-12-20 on the proposal table.
 
 ## D8: Additional pi flags and container settings
@@ -89,7 +89,7 @@ Additions made by the implementation branches are merged here in wave 2.
   `error` rows.
 - **Why**: an infrastructure failure such as HTTP 429 outside the flat-rate
   window says nothing about the setup.
-- **Evidence**: manager brief section 2 ("Provider errors get `status`
+- **Evidence**: project brief section 2 ("Provider errors get `status`
   `error` (infrastructure), not a failed task").
 
 ## D10: Log files
@@ -109,7 +109,7 @@ Additions made by the implementation branches are merged here in wave 2.
   per million tokens). pi's `usage.cost` is not used.
 - **Why**: the owner's public Reddit reply promises cost per solve for v1; one
   computation method keeps the numbers reproducible.
-- **Evidence**: owner decision of 2026-12-20, relayed by the manager (message
+- **Evidence**: owner decision of 2026-12-20 (message
   `01a294e5-7fb9-702c-812c-2c18592da8fd`): "v1 IS FROZEN ... ONE EXCEPTION,
   owner-approved because his public Reddit reply promises it for v1: COST PER
   SOLVE, minimal".

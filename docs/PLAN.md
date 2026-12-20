@@ -1,7 +1,6 @@
 # Plan: pi-harness-eval v1
 
-Status: v1 complete on 2026-12-20 (waves 0 to 5). Owner of this document: the
-orchestrator.
+Status: v1 complete on 2026-12-20.
 
 `docs/SPEC-v1.md` stays the binding specification. This plan adds what the spec
 does not define and what two parallel implementation branches must share: the
@@ -17,21 +16,12 @@ with a stdlib-only runner that resumes after an interruption.
 The Definition of Done is verified in GitHub Actions because the development
 machine has no working Docker. A real end-to-end run is part of v1.
 
-## 2. Waves, owners, gates
+## 2. History
 
-| Wave | Owner | Work | Gate to pass |
-|---|---|---|---|
-| 0 | Orchestrator | This plan, deviations file, contracts | Committed on `main` |
-| 1 | AGY worker `feat/runner` | Image, runner, runner tests, workflows, README runner parts | Unit tests green on host; branch pushed |
-| 1 | AGY worker `feat/tasks` | Two tasks, hidden tests, check script, reference and near-miss solutions, task docs | Fail-before and pass-after proven on host; branch pushed |
-| 2 | Orchestrator | Merge both branches, push `main` | CI green on `main` |
-| 3 | AGY reviewer (read-only) | Full review of `main` | Findings with `path:line`, severity, cause, fix |
-| 4 | Orchestrator + AGY workers | Fix HIGH and MEDIUM, second review pass, real e2e run | Second review clean; `results.csv` and logs collected |
-| 5 | Orchestrator | DoD report, README final pass, `CHANGELOG.md` `0.1.0` | Final report to the manager |
-
-Every AGY worker runs on `google/gemini-4-hydrogen-high`. Every deliverable is
-verified by the orchestrator from evidence (files, command output, CI runs),
-never from a worker's claim.
+v1 was built and verified in five steps: plan and contracts, two parallel
+implementation branches (runner, tasks), merge with CI green, an independent
+read-only review, then fixes, a second review pass and the real end-to-end run.
+Every deliverable was verified from evidence (files, command output, CI runs).
 
 ## 3. Contracts
 
@@ -116,7 +106,7 @@ docker run --rm --network none --user <uid>:<gid> -w /grade \
 - **Exit code 1**: tests ran and at least one failed (pytest exit status 1).
 - **Any other code**: infrastructure error (pytest 2 to 5, missing interpreter,
   bash error). The runner records `status=error` for such a run.
-- **Inside the script** (hardened after a manager review flag): `cd` next to the
+- **Inside the script** (hardened after review): `cd` next to the
   script, then run
   `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider --continue-on-collection-errors tests`.
   `-c` names a grader-owned configuration file (`tests/pytest.ini`, content
@@ -419,19 +409,6 @@ the resume behaviour.
   bash exists; `pytest` runs the interpreter command directly.
 - **Exit code**: 0 only when every applicable check passes.
 
-### 3.11 File ownership in wave 1
-
-- **`feat/runner`**: `Dockerfile`, `.dockerignore`, `docker/`, `eval_runner.py`,
-  `tests/` (runner tests, fixtures, stub), `.github/workflows/`, `README.md`
-  (runner parts, with a marker where the tasks section is merged later),
-  `docs/DEVIATIONS-runner.md`.
-- **`feat/tasks`**: `tasks/`, `scripts/check_tasks.py`,
-  `tests/test_check_tasks.py`, `docs/TASK-VALIDATION.md`,
-  `docs/readme-tasks-section.md`, `docs/DEVIATIONS-tasks.md`, `solutions/`
-  (gitignored, stays on the host).
-- **Untouched by both**: `.gitignore`, `.gitattributes`, `LICENSE`,
-  `docs/SPEC-v1.md`, `docs/PLAN.md`, `docs/DEVIATIONS.md`, `main`.
-
 ## 4. Decisions taken
 
 | # | Decision | Why |
@@ -445,9 +422,9 @@ the resume behaviour.
 | D7 | Grading exit code 1 means fail, anything else means error | Separates "tests ran and failed" from a broken harness |
 | D8 | Agent container runs as the host user | Temp cleanup keeps working; files are not root-owned |
 | D9 | Setup hook runs without the API key | A setup's install script has no reason to see the credential |
-| D10 | Summary table keeps the seven specified columns | The spec binds them; extra metrics went to the owner for a decision |
-| D11 | `Cost per Solve` added as the last summary column, costs computed by the runner | Owner decision of 2026-12-20: his public Reddit reply promises cost per solve for v1 |
-| D12 | Grading calls pytest with `-c tests/pytest.ini --rootdir=.` | Manager review flag: pytest must never read a file the candidate controls |
+| D10 | Summary table keeps the seven specified columns | The spec binds them; extra metrics were decided separately |
+| D11 | `Cost per Solve` added as the last summary column, costs computed by the runner | Maintainer decision of 2026-12-20: the public Reddit reply promises cost per solve for v1 |
+| D12 | Grading calls pytest with `-c tests/pytest.ini --rootdir=.` | Review note: pytest must never read a file the candidate controls |
 
 ## 5. Verified facts (pi 1.10.0, host probes of 2026-12-20)
 
@@ -493,7 +470,7 @@ stored credential was used.
 The owner's post asks for a harness challenge: same model, same budget, hidden
 tasks, stock pi as the baseline, ranked by pass rate and cost per solve. The
 comments add cache rates, prompt overhead, prompt junk, harder tasks and
-compaction. The owner decided on 2026-12-20 (through the manager):
+compaction. The maintainer decided on 2026-12-20:
 
 - **v1 is frozen**: the spec plus the non-breaking items adopted below.
 - **One exception for v1**: cost per solve in its minimal form.

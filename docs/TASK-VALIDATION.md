@@ -25,7 +25,7 @@ Wave 4 re-validation (isolated venv `%TEMP%\pi-eval-verify-venv\Scripts\python.e
 `-I -B` active):
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe" --solutions-dir C:/Users/Alessandro/source/pi/packages/pi-harness-eval/solutions
+PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe" --solutions-dir <repo>/solutions
 ```
 
 Output (exit code `0`):
@@ -52,7 +52,7 @@ Output (exit code `0`):
 Command:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode pytest --solutions-dir C:/Users/Alessandro/source/pi/packages/pi-harness-eval/solutions
+PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode pytest --solutions-dir <repo>/solutions
 ```
 
 Output (exit code `0`):

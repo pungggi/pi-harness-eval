@@ -1,8 +1,8 @@
 # Changelog
 
 All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
-YYYY-MM-DD. The repository is private and nothing is published: a version marks
-a reviewed state of `main`.
+YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
+beyond the repository itself.
 
 ## [0.1.0] - 2026-12-20
 
