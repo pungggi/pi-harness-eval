@@ -23,10 +23,6 @@ jobs:
           - os: windows-latest
             python-version: "3.14"
     runs-on: ${{ matrix.os }}
-    env:
-      # Keep bytecode out of the checkout: a __pycache__ directory inside a
-      # task repo or a fixture makes the task lint fail on purpose.
-      PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -34,15 +30,27 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install pytest
         run: python -m pip install --disable-pip-version-check pytest
+      # Keep bytecode out of the checkout for every Python step: a __pycache__
+      # directory inside a task repo or a fixture makes the task lint fail.
       - name: Run unit tests
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
         run: python -m unittest discover -s tests -t . -v
       - name: Compile check
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
         run: python -m compileall -q .
       - name: Summary only on fresh clone
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
         run: python eval_runner.py --summary-only
       - name: Dry run validation
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
         run: python eval_runner.py --dry-run
       - name: Task checks (local)
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
         run: python scripts/check_tasks.py --mode local
 
   docker:
