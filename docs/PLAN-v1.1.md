@@ -10,7 +10,8 @@ Three items, decided by the maintainer after the first real run:
 1. **Token budget per run**: `--max-tokens`, status `budget`.
 2. **Static setup report**: `--report-setups`, no model call.
 3. **Compaction and recall task**: a third starter task whose long history is
-   generated live, with compactions forced by a task-level Pi settings override.
+   generated live, with compactions forced by a task-level Pi settings override,
+   a task-level compaction requirement and status `invalid`.
 
 Not in 0.2.0: a cost cap (`--max-cost`), the two-tier model matrix, task packs.
 
@@ -24,8 +25,10 @@ Not in 0.2.0: a cost cap (`--max-cost`), the two-tier model matrix, task packs.
 3. An independent read-only review examines `v1.1`. Findings are fixed on `v1.1`
    and a second review pass confirms them.
 4. The real run happens on `v1.1` inside the flat-rate window, at list price:
-   `stock-pi`, all tasks, one pass. The compaction task must show at least one
-   compaction in its events.
+   `stock-pi`, all tasks, one pass, with `--timeout 600`. The `E2E Eval`
+   workflow defaults to 600 seconds; the runner's own default stays at 300
+   seconds, as the specification fixes it. The compaction task must show at
+   least one compaction in its events.
 5. Only then `v1.1` is merged into `main`. Versions are tagged by the
    maintainer after acceptance; nothing is published.
 
@@ -104,8 +107,13 @@ Not in 0.2.0: a cost cap (`--max-cost`), the two-tier model matrix, task packs.
 ### 3.4 CSV column `compactions`
 
 - Appended as the 16th column after `pi_version`: `compactions`, the number of
-  `compaction_start` events in the run's event stream. It is `0` for tasks
-  without compaction and for runs that ended before any.
+  **completed** compactions in the run's event stream: `compaction_end` events
+  with `aborted` false and a `result` object. It is `0` for tasks without
+  compaction and for runs that ended before any.
+- Why completed and not started: `compaction_start` is emitted before the
+  `session_before_compact` hook runs, and a hook can still cancel the
+  compaction. A started-then-cancelled compaction kept the full history and
+  must not count.
 - The reader accepts rows with 8, 11, 13 or 15 columns as before.
 
 ### 3.5 Compaction and recall task
@@ -116,8 +124,7 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
   session. Nothing in the workspace can regenerate or reveal them afterwards.
 - **Forced compaction**: through `agent-settings.json`
   (`compaction.modelOverrides` for the run's model), with margins that
-  guarantee at least one compaction before the questions are asked, within
-  `--timeout 300`.
+  guarantee at least one compaction before the questions are asked.
 - **Grading**: N fact questions, pass at k correct. The exit code contract is
   unchanged (0 pass, 1 fail, other error). The mechanism is part of the design.
 - **Seeded sessions are never graded**: a variant that opens a prepared session
@@ -125,6 +132,10 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
 - **Validation on the host**: the unmodified repo fails, a reference run passes,
   a near miss with k-1 correct answers fails. Reference material stays outside
   the repository (`solutions/`, gitignored).
+- **Trust model**: the workspace is writable by the agent. The design makes
+  cheating visible (protocol tests, logged tool calls, the `compactions`
+  column and the status below) but cannot prevent a deliberately cheating
+  setup from forging files. The README says so.
 
 ### 3.6 Threshold grading in the check script
 
@@ -133,6 +144,24 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
   when the grader-owned summary line reports the threshold as met. The output
   format of that line is defined in the design.
 - Fail-before, determinism, planted files and near misses keep their meaning.
+
+### 3.7 Compaction requirement and status `invalid`
+
+- A task may declare `tasks/<task>/requirements.json`, for example
+  `{"min_compactions": 1}`. `min_compactions` is a non-negative integer; a
+  task without the file requires nothing.
+- When the agent finished normally (no timeout, error or budget) and the run's
+  completed compactions are below `min_compactions`, the runner records
+  `status=invalid`: `passed` is `false`, the run is not graded, and the row is
+  completed for resume. Rerunning would only spend tokens on a run that cannot
+  test what the task measures.
+- Why: a pass without a completed compaction did not test recall. Examples are
+  a setup that cancels compaction, or an agent that runs every step in one
+  shell command and keeps notes outside the conversation.
+- In the summary, `invalid` rows count like `failed` rows: they are completed
+  runs that did not pass. A note under the table gives their number.
+- `scripts/check_tasks.py` lints the file: a JSON object with known keys only
+  and an integer `min_compactions` of at least 0.
 
 ## 4. Decisions taken
 
@@ -144,18 +173,24 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
 | V4 | HarnessTax is cited, not reused for the static report | It analyses finished sessions, not setups before a run |
 | V5 | Task settings are merged over setup settings, task wins | A task must be able to force compaction for every setup |
 | V6 | `v1.1` is reviewed before it reaches `main` | The repository is public: only reviewed work lands on `main` |
+| V7 | `compactions` counts completed compactions | A started compaction can still be cancelled by a hook |
+| V8 | Status `invalid` when a task's compaction requirement is not met | A pass without compaction did not test recall and must not count |
 
 ## 5. Definition of Done for 0.2.0
 
 1. CI green on `v1.1` and on `main` after the merge.
 2. Budget: unit tests and the stub integration test prove status `budget`,
    the kill, and the resume behaviour.
+2a. Compaction requirement: unit tests prove that a run below `min_compactions`
+   gets `status=invalid`, is not graded and is skipped on resume, and that a
+   cancelled compaction does not count.
 3. Report: the Docker test with the real image proves the table for `stock-pi`
    and a fixture setup without any API key.
 4. Compaction task: fail-before, reference pass and near miss proven on the host
    and recorded in `docs/TASK-VALIDATION.md`.
-5. Real run on `v1.1`, at list price: both earlier tasks and the new task run;
-   the new task's events contain at least one `compaction_start`; `results.csv`
-   has the `compactions` column.
+5. Real run on `v1.1`, at list price, with `--timeout 600`: both earlier
+   tasks and the new task run; the new task records at least one completed
+   compaction (`compactions` of at least 1 in `results.csv`) and no `invalid`
+   row; `results.csv` has the `compactions` column.
 6. README, `CHANGELOG.md` `0.2.0` and `docs/DEVIATIONS.md` describe every
    change.
