@@ -11,7 +11,8 @@ beyond the repository itself.
 - **Token budget (`--max-tokens`)**: monitors streamed `usage.totalTokens` across assistant messages (including cache reads) and kills the agent container when the running total exceeds the cap. Overruns record status `budget` with token counts captured up to the kill, are skipped on resume, and are reported in a summary note (`Budget overruns: N run(s).`).
 - **Static setup report (`--report-setups`, `--report-json`)**: captures each setup's first `/v1/chat/completions` system prompt and tool schemas using a loopback-only stdlib capture server and a dummy key, without model calls or real credentials. Includes `docs/SETUP-REPORT.md` with the HarnessTax evaluation and a real-image Docker check in CI.
 - **Task-level settings (`tasks/<task>/agent-settings.json`)**: deep-merges optional per-task settings over setup settings (task wins, nested objects merged key by key, lists replaced) and resolves `"eval/{{EVAL_MODEL}}"` object keys to the active model reference.
-- **CSV `compactions` column**: appended as the 16th column counting `compaction_start` events; the reader continues to tolerate 8-, 11-, 13-, and 15-column files.
+- **CSV `compactions` column**: appended as the 16th column counting completed compactions (`compaction_end` events with `aborted: false` and a `result` object); the reader continues to tolerate 8-, 11-, 13-, and 15-column files.
+- **Compaction requirement (`tasks/<task>/requirements.json`) and status `invalid`**: optional per-task `min_compactions` requirement. Normal runs below that count are recorded as `invalid` (not graded, counted like `failed`, skipped on resume) with a summary note reporting their count.
 
 ### Changed
 

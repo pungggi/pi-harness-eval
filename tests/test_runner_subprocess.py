@@ -694,6 +694,48 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertEqual(proc_rj.returncode, 2)
             self.assertIn("--report-setups", proc_rj.stderr)
 
+    def test_execute_single_run_marks_invalid_when_below_min_compactions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+            task_dir = tasks_dir / "sample_bugfix"
+            (task_dir / "requirements.json").write_text('{"min_compactions": 1}\n', encoding="utf-8")
+            logs_dir = root / "logs"
+
+            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False):
+                if "/grade/test_hidden.sh" in cmd:
+                    raise AssertionError("invalid run must not be graded")
+                lines = [
+                    json.dumps({"type": "compaction_start", "reason": "threshold"}) + "\n",
+                    json.dumps({"type": "compaction_end", "reason": "threshold", "aborted": True, "willRetry": False}) + "\n",
+                    json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}}}) + "\n",
+                    json.dumps({"type": "agent_settled", "aborted": False}) + "\n",
+                ]
+                return 0, False, 0.2, lines
+
+            tracker = eval_runner.ActiveContainerTracker()
+            with mock.patch("eval_runner._run_container_streaming", side_effect=fake_stream):
+                row = eval_runner.execute_single_run(
+                    eval_runner.RunSpec("stock-pi", "sample_bugfix", 1),
+                    setups_dir=setups_dir,
+                    tasks_dir=tasks_dir,
+                    logs_dir=logs_dir,
+                    image="pi-eval-runner",
+                    base_url="http://localhost",
+                    model_id="m",
+                    thinking=None,
+                    timeout_sec=10,
+                    grade_timeout_sec=10,
+                    template_path=None,
+                    keep_workdirs=False,
+                    api_key="dummy-key-123",
+                    tracker=tracker,
+                )
+            self.assertEqual(row.status, "invalid")
+            self.assertFalse(row.passed)
+            self.assertEqual(row.compactions, 0)
+
     def test_budget_kill_records_usage_seen_up_to_kill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

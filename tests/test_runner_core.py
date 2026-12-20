@@ -533,11 +533,16 @@ class JsonlUsageAndStatusTests(unittest.TestCase):
         }))
         self.assertEqual(acc.running_total_tokens(), 200)
 
-        # Compaction events counted on compaction_start only
+        # Compaction events: only compaction_end with aborted=false and a result dict counts
         acc.feed_line(json.dumps({"type": "compaction_start", "reason": "threshold"}))
+        # Cancelled compaction (aborted=true) must not count
+        acc.feed_line(json.dumps({"type": "compaction_start", "reason": "threshold"}))
+        acc.feed_line(json.dumps({"type": "compaction_end", "reason": "threshold", "aborted": True, "willRetry": False}))
+        # Failed compaction (no result) must not count
         acc.feed_line(json.dumps({"type": "compaction_end", "reason": "threshold", "aborted": False, "willRetry": False}))
+        # Completed compaction with result dict counts as 1
         acc.feed_line(json.dumps({"type": "compaction_start", "reason": "overflow"}))
-        acc.feed_line(json.dumps({"type": "compaction_end", "reason": "overflow", "aborted": False, "willRetry": True}))
+        acc.feed_line(json.dumps({"type": "compaction_end", "reason": "overflow", "aborted": False, "willRetry": True, "result": {"summary": "ok"}}))
 
         # Second turn update adds to committed total
         acc.feed_line(json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}))
@@ -549,12 +554,73 @@ class JsonlUsageAndStatusTests(unittest.TestCase):
         acc.feed_line(json.dumps({"type": "agent_settled", "aborted": False}))
 
         summary = acc.finalize()
-        self.assertEqual(summary.compactions, 2)
+        self.assertEqual(summary.compactions, 1)
         self.assertEqual(summary.input_tokens, 120)
         self.assertEqual(summary.output_tokens, 65)
         self.assertEqual(summary.cache_read_tokens, 230)
         self.assertEqual(summary.cache_write_tokens, 5)
         self.assertEqual(summary.first_prompt_tokens, 150)
+
+    def test_compaction_counting_edge_cases(self) -> None:
+        # compaction_start without compaction_end counts 0
+        s1 = eval_runner.parse_jsonl_events([
+            json.dumps({"type": "compaction_start", "reason": "threshold"}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        self.assertEqual(s1.compactions, 0)
+
+        # compaction_end with aborted=true counts 0
+        s2 = eval_runner.parse_jsonl_events([
+            json.dumps({"type": "compaction_start", "reason": "threshold"}),
+            json.dumps({"type": "compaction_end", "reason": "threshold", "aborted": True, "result": {"summary": "x"}}),
+        ])
+        self.assertEqual(s2.compactions, 0)
+
+        # compaction_end with aborted=false and a result object counts 1
+        s3 = eval_runner.parse_jsonl_events([
+            json.dumps({"type": "compaction_start", "reason": "threshold"}),
+            json.dumps({"type": "compaction_end", "reason": "threshold", "aborted": False, "result": {"summary": "x"}}),
+        ])
+        self.assertEqual(s3.compactions, 1)
+
+    def test_invalid_status_classification_resume_and_summary_note(self) -> None:
+        no_cmp = eval_runner.UsageSummary(10, 5, 0, 0, 10, "stop", True, False, False, compactions=0)
+        with_cmp = eval_runner.UsageSummary(10, 5, 0, 0, 10, "stop", True, False, False, compactions=1)
+        self.assertEqual(eval_runner.classify_agent_outcome(False, 0, no_cmp, min_compactions=1), "invalid")
+        self.assertIsNone(eval_runner.classify_agent_outcome(False, 0, with_cmp, min_compactions=1))
+        # budget, timeout, and error still take precedence over invalid
+        self.assertEqual(
+            eval_runner.classify_agent_outcome(False, 0, no_cmp, budget_exceeded=True, min_compactions=1),
+            "budget",
+        )
+        self.assertEqual(
+            eval_runner.classify_agent_outcome(True, -1, no_cmp, min_compactions=1),
+            "timeout",
+        )
+        self.assertEqual(
+            eval_runner.classify_agent_outcome(False, 1, no_cmp, min_compactions=1),
+            "error",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            r_inv = eval_runner.ResultRow("stock-pi", "t_cmp", 1, False, 5.0, 100, 20, "invalid", 0, 0, 100, 0.01, 0.01, "m", "1.10.0", 0)
+            eval_runner.append_result_row(csv_path, r_inv)
+            rows, completed = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].status, "invalid")
+            self.assertIn(("stock-pi", "t_cmp", 1), completed)
+
+        summary_rows = [
+            eval_runner.ResultRow("stock-pi", "t1", 1, True, 10.0, 100, 50, "passed"),
+            eval_runner.ResultRow("stock-pi", "t2", 1, False, 6.0, 80, 20, "invalid"),
+        ]
+        table = eval_runner.format_summary(summary_rows)
+        self.assertIn("| stock-pi | 50.0% | 2 | 8.0s | 0 | 125 | baseline | n/a |", table)
+        self.assertIn(
+            "Note: Runs that did not meet the task's compaction requirement: 1.",
+            table,
+        )
 
 
 class ModelsJsonAndSecurityTests(unittest.TestCase):
@@ -841,6 +907,37 @@ class TaskSettingsTests(unittest.TestCase):
             )
             with self.assertRaises(eval_runner.ConfigError):
                 eval_runner.validate_task(task_dir)
+
+    def test_load_task_requirements_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = Path(tmp) / "task_req"
+            (task_dir / "repo").mkdir(parents=True)
+            (task_dir / "tests").mkdir(parents=True)
+            (task_dir / "prompt.txt").write_bytes(b"Do task.\n")
+            (task_dir / "test_hidden.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+
+            self.assertEqual(eval_runner.load_task_requirements(task_dir), 0)
+
+            (task_dir / "requirements.json").write_text('{"min_compactions": 1}\n', encoding="utf-8")
+            self.assertEqual(eval_runner.load_task_requirements(task_dir), 1)
+            self.assertEqual(eval_runner.validate_task(task_dir), "Do task.\n")
+
+            (task_dir / "requirements.json").write_text('{"min_compactions": 0}\n', encoding="utf-8")
+            self.assertEqual(eval_runner.load_task_requirements(task_dir), 0)
+
+            for bad in (
+                "{bad json",
+                '["not-an-object"]',
+                '{"unknown": 1}',
+                '{"min_compactions": -1}',
+                '{"min_compactions": true}',
+                '{"min_compactions": "1"}',
+                '{"min_compactions": 1.5}',
+            ):
+                with self.subTest(bad=bad):
+                    (task_dir / "requirements.json").write_text(bad, encoding="utf-8")
+                    with self.assertRaises(eval_runner.ConfigError):
+                        eval_runner.validate_task(task_dir)
 
 
 class SetupReportUnitTests(unittest.TestCase):

@@ -35,6 +35,8 @@ DEFAULT_RESULTS_PATH = Path("results.csv")
 DEFAULT_IMAGE = "pi-eval-runner"
 DEFAULT_LOGS_DIR = Path("logs")
 TASK_AGENT_SETTINGS_FILENAME = "agent-settings.json"
+TASK_REQUIREMENTS_FILENAME = "requirements.json"
+KNOWN_TASK_REQUIREMENT_KEYS = frozenset({"min_compactions"})
 EVAL_MODEL_PLACEHOLDER = "eval/{{EVAL_MODEL}}"
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -62,8 +64,8 @@ CSV_COLUMNS_13 = CSV_COLUMNS[:13]
 CSV_COLUMNS_11 = CSV_COLUMNS[:11]
 LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
 
-COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget"})
-VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "error"})
+COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
+VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
 
 
 class ConfigError(Exception):
@@ -370,6 +372,7 @@ def validate_task(task_dir: Path) -> str:
         raise ConfigError(f"CRLF line endings are not allowed in {hidden_script}")
 
     load_task_agent_settings(task_dir)
+    load_task_requirements(task_dir)
 
     return prompt_text
 
@@ -438,6 +441,32 @@ def load_task_agent_settings(
     if model_id is not None:
         return _replace_model_key_placeholder(data, model_id)
     return data
+
+
+def load_task_requirements(task_dir: Path) -> int:
+    """Load optional tasks/<task>/requirements.json and return min_compactions."""
+    req_path = task_dir / TASK_REQUIREMENTS_FILENAME
+    if not req_path.exists():
+        return 0
+    label = f"task {TASK_REQUIREMENTS_FILENAME} ({req_path})"
+    data = _load_plain_json_object(req_path, label)
+    unknown = sorted(set(data.keys()) - KNOWN_TASK_REQUIREMENT_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"Invalid {label}: unknown key(s): {', '.join(unknown)}"
+        )
+    if "min_compactions" not in data:
+        return 0
+    min_compactions = data["min_compactions"]
+    if isinstance(min_compactions, bool) or not isinstance(min_compactions, int):
+        raise ConfigError(
+            f"Invalid {label}: 'min_compactions' must be a non-negative integer"
+        )
+    if min_compactions < 0:
+        raise ConfigError(
+            f"Invalid {label}: 'min_compactions' must be a non-negative integer"
+        )
+    return min_compactions
 
 
 def merge_task_settings_into_agent_dir(
@@ -905,8 +934,9 @@ class EventStreamAccumulator:
                 self._finalize_current()
             elif self._in_assistant:
                 self._finalize_current()
-        elif etype == "compaction_start":
-            self._compactions += 1
+        elif etype == "compaction_end":
+            if event.get("aborted") is False and isinstance(event.get("result"), dict):
+                self._compactions += 1
         elif etype == "auto_retry_end":
             if event.get("success") is False:
                 self._auto_retry_failed = True
@@ -964,8 +994,9 @@ def classify_agent_outcome(
     returncode: int,
     usage: UsageSummary,
     budget_exceeded: bool = False,
+    min_compactions: int = 0,
 ) -> Optional[str]:
-    """Return 'budget', 'timeout', or 'error' if agent failed; None when ready to grade."""
+    """Return 'budget', 'timeout', 'error', or 'invalid'; None when ready to grade."""
     if budget_exceeded:
         return "budget"
     if timed_out:
@@ -978,6 +1009,8 @@ def classify_agent_outcome(
         return "error"
     if usage.final_stop_reason in ("error", "aborted"):
         return "error"
+    if usage.compactions < min_compactions:
+        return "invalid"
     return None
 
 
@@ -1002,6 +1035,7 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
     }
     error_rows: list[ResultRow] = []
     budget_count = 0
+    invalid_count = 0
 
     for row in rows:
         bucket = stats_map.setdefault(
@@ -1024,6 +1058,8 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
                 bucket["timeout_runs"] += 1
             if row.status == "budget":
                 budget_count += 1
+            if row.status == "invalid":
+                invalid_count += 1
             bucket["total_duration"] += row.duration_sec
             bucket["total_tokens"] += row.input_tokens + row.output_tokens
             if row.cost_input_usd is None or row.cost_output_usd is None:
@@ -1094,7 +1130,7 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             f"{avg_time_str} | {item.timeout_runs} | {avg_tokens_str} | {delta_str} | {cost_str} |"
         )
 
-    if error_rows or budget_count:
+    if error_rows or budget_count or invalid_count:
         lines.append("")
     if error_rows:
         listed = ", ".join(
@@ -1105,6 +1141,10 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
         )
     if budget_count:
         lines.append(f"Note: Budget overruns: {budget_count} run(s).")
+    if invalid_count:
+        lines.append(
+            f"Note: Runs that did not meet the task's compaction requirement: {invalid_count}."
+        )
 
     return "\n".join(lines)
 
@@ -1626,6 +1666,7 @@ def execute_single_run(
     task_dir = tasks_dir / spec.task
     prompt_text = validate_task(task_dir)
     task_settings = load_task_agent_settings(task_dir, model_id=model_id)
+    min_compactions = load_task_requirements(task_dir)
 
     setup_models_path = setup_dir / "models.json"
     models_doc = generate_models_json(
@@ -1752,6 +1793,7 @@ def execute_single_run(
             agent_rc,
             usage,
             budget_exceeded=budget_exceeded.is_set(),
+            min_compactions=min_compactions,
         )
         if agent_failure_status is not None:
             return ResultRow(

@@ -162,10 +162,12 @@ Additions made by the implementation branches are merged here in wave 2.
 ## D17: Appended CSV column `compactions`
 
 - **What**: `compactions` is appended as the 16th CSV column after `pi_version`,
-  counting `compaction_start` events observed in the JSONL stream. The reader
-  continues to accept 8-, 11-, 13-, and 15-column files.
-- **Why**: compaction counts make context-pressure behavior directly comparable
-  across setups without altering the existing column order.
+  counting completed compactions (`compaction_end` events with `aborted: false`
+  and a `result` object). The reader continues to accept 8-, 11-, 13-, and
+  15-column files.
+- **Why**: `compaction_start` fires before hooks run and a hook can still cancel
+  compaction; counting completed compactions keeps context-pressure comparisons
+  accurate without altering existing column order.
 - **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
   3.4).
 
@@ -187,3 +189,16 @@ Additions made by the implementation branches are merged here in wave 2.
 - **Why**: longer setups and the compaction task need the larger wall-clock
   budget.
 - **Evidence**: maintainer decision of 2026-12-20.
+
+## D20: Compaction requirement and status `invalid`
+
+- **What**: optional `tasks/<task>/requirements.json` with integer
+  `min_compactions >= 0`. When a run finishes normally with fewer completed
+  compactions than required, the runner records status `invalid` (`passed`
+  `false`, not graded, completed for resume, counted like `failed` in the
+  summary with a dedicated note).
+- **Why**: a run that never completed a required compaction did not test recall
+  after compaction, and retrying it would only spend tokens without testing the
+  task contract.
+- **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
+  3.7).
