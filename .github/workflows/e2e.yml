@@ -1,0 +1,76 @@
+name: E2E Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      setups:
+        description: Comma-separated setup names or 'all'
+        required: true
+        default: stock-pi
+        type: string
+      tasks:
+        description: Comma-separated task names or 'all'
+        required: true
+        default: all
+        type: string
+      passes:
+        description: Number of passes per task
+        required: true
+        default: "1"
+        type: string
+      timeout:
+        description: Per-run agent timeout in seconds
+        required: true
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-harness-eval-e2e
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Check flat-rate UTC window (16:00 to 00:00 UTC)
+        run: |
+          hour="$(date -u +%H)"
+          if [ "$hour" -lt 16 ]; then
+            echo "::warning::E2E run started at ${hour}:00 UTC, outside the 16:00 to 00:00 UTC window."
+          fi
+      - name: Build runner image
+        run: docker build -t pi-eval-runner .
+      - name: Run evaluation
+        env:
+          EVAL_API_KEY: ${{ secrets.EVAL_API_KEY }}
+          INPUT_SETUPS: ${{ inputs.setups }}
+          INPUT_TASKS: ${{ inputs.tasks }}
+          INPUT_PASSES: ${{ inputs.passes }}
+          INPUT_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          python3 eval_runner.py \
+            --setups "$INPUT_SETUPS" \
+            --tasks "$INPUT_TASKS" \
+            --passes "$INPUT_PASSES" \
+            --timeout "$INPUT_TIMEOUT"
+      - name: Publish summary table
+        if: always()
+        run: |
+          python3 eval_runner.py --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-results-${{ github.run_id }}
+          path: |
+            results.csv
+            logs/
+          if-no-files-found: warn
