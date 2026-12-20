@@ -667,6 +667,123 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertIn("Failed to stage grading directory", grade_log)
             self.assertIn("simulated staging copy error", grade_log)
 
+    def test_invalid_max_tokens_and_report_json_flags_exit_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            for bad in ("-1", "abc"):
+                with self.subTest(max_tokens=bad):
+                    proc = self._run_cli(
+                        [
+                            "--dry-run",
+                            "--max-tokens",
+                            bad,
+                            "--setups-dir",
+                            str(setups_dir),
+                            "--tasks-dir",
+                            str(tasks_dir),
+                        ],
+                        root,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+
+            proc_rj = self._run_cli(
+                ["--report-json", str(root / "report.json")],
+                root,
+            )
+            self.assertEqual(proc_rj.returncode, 2)
+            self.assertIn("--report-setups", proc_rj.stderr)
+
+    def test_budget_kill_records_usage_seen_up_to_kill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+            logs_dir = root / "logs"
+
+            stream_lines = [
+                json.dumps({"type": "session", "version": 3}) + "\n",
+                json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}) + "\n",
+                json.dumps({
+                    "type": "message_update",
+                    "usage": {"input": 420, "output": 80, "cacheRead": 300, "cacheWrite": 40, "totalTokens": 840},
+                }) + "\n",
+            ]
+
+            class _BudgetFakeProc:
+                def __init__(self) -> None:
+                    self.stdout = mock.MagicMock()
+                    self._lines = list(stream_lines)
+                    self.stderr = mock.MagicMock()
+                    self.stderr.readline.return_value = b""
+                    self.returncode = -9
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return -9
+
+                def kill(self) -> None:
+                    pass
+
+                def poll(self) -> int:
+                    return -9
+
+            def _fake_readline() -> bytes:
+                if proc._lines:
+                    return proc._lines.pop(0).encode("utf-8")
+                return b""
+
+            proc = _BudgetFakeProc()
+            proc.stdout.readline.side_effect = _fake_readline
+
+            tracker = eval_runner.ActiveContainerTracker()
+            with (
+                mock.patch("eval_runner.subprocess.Popen", return_value=proc),
+                mock.patch("eval_runner.docker_kill_container") as mock_kill,
+            ):
+                row = eval_runner.execute_single_run(
+                    eval_runner.RunSpec("stock-pi", "sample_bugfix", 1),
+                    setups_dir=setups_dir,
+                    tasks_dir=tasks_dir,
+                    logs_dir=logs_dir,
+                    image="pi-eval-runner",
+                    base_url="http://localhost",
+                    model_id="m",
+                    thinking=None,
+                    timeout_sec=30,
+                    grade_timeout_sec=10,
+                    template_path=None,
+                    keep_workdirs=False,
+                    api_key="dummy-budget-secret-123",
+                    tracker=tracker,
+                    max_tokens=500,
+                )
+            mock_kill.assert_called_once()
+            self.assertEqual(row.status, "budget")
+            self.assertFalse(row.passed)
+            self.assertEqual(row.input_tokens, 420)
+            self.assertEqual(row.output_tokens, 80)
+            self.assertEqual(row.cache_read_tokens, 300)
+            self.assertEqual(row.cache_write_tokens, 40)
+
+    def test_report_setups_without_docker_exits_two_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            setups_dir, _ = _create_workspace_fixtures(root)
+            proc = self._run_cli(
+                ["--report-setups", "--setups-dir", str(setups_dir)],
+                root,
+                env_overrides={
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "FAKE_DOCKER_MODE": "no_docker",
+                },
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("Configuration error:", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
