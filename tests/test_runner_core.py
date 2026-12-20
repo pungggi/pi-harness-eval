@@ -197,6 +197,31 @@ class CsvAndResumeTests(unittest.TestCase):
             self.assertEqual(len(reloaded), 6)
             self.assertIn(("stock-pi", "task_01", 2), completed2)
 
+    def test_rewrite_clean_results_atomic_and_cleans_up_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            csv_path = tmp_path / "results.csv"
+            original_content = "original,sentinel\n"
+            csv_path.write_text(original_content, encoding="utf-8", newline="\n")
+
+            rows = [
+                eval_runner.ResultRow("stock-pi", "t1", 1, True, 1.5, 10, 5, "passed"),
+                eval_runner.ResultRow("custom", "t1", 1, False, 2.5, 20, 8, "failed"),
+            ]
+            # Simulated failure before os.replace leaves original untouched and removes temp file
+            with mock.patch("eval_runner.os.replace", side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    eval_runner.rewrite_clean_results(csv_path, rows)
+            self.assertEqual(csv_path.read_text(encoding="utf-8"), original_content)
+            self.assertEqual([p.name for p in tmp_path.iterdir()], ["results.csv"])
+
+            # Clean rewrite writes expected rows and leaves no temp file behind
+            eval_runner.rewrite_clean_results(csv_path, rows)
+            self.assertEqual([p.name for p in tmp_path.iterdir()], ["results.csv"])
+            reloaded, completed = eval_runner.load_results(csv_path)
+            self.assertEqual(reloaded, rows)
+            self.assertEqual(completed, {("stock-pi", "t1", 1), ("custom", "t1", 1)})
+
     def test_malformed_middle_line_raises_config_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "results.csv"
@@ -257,6 +282,28 @@ class SummaryTableTests(unittest.TestCase):
         self.assertIn("| mixed-missing | 50.0% | 2 | 5.0s | 0 | 60 | +16.7 pp | n/a |", table)
         self.assertIn("| stock-pi | 33.3% | 3 | 106.7s | 1 | 133 | baseline | $0.0300 |", table)
         self.assertIn("| zero-solves | 0.0% | 1 | 5.0s | 0 | 60 | -33.3 pp | n/a |", table)
+
+    def test_summary_omits_retried_error_rows_that_later_completed(self) -> None:
+        rows = [
+            eval_runner.ResultRow("stock-pi", "t1", 1, False, 1.0, 0, 0, "error"),
+            eval_runner.ResultRow("stock-pi", "t1", 2, False, 1.0, 0, 0, "error"),
+            eval_runner.ResultRow("stock-pi", "t1", 3, False, 1.0, 0, 0, "error"),
+            eval_runner.ResultRow("stock-pi", "t1", 1, True, 5.0, 10, 5, "passed"),
+            eval_runner.ResultRow("stock-pi", "t1", 2, False, 6.0, 10, 5, "failed"),
+            eval_runner.ResultRow("stock-pi", "t1", 3, False, 300.0, 10, 0, "timeout"),
+        ]
+        table = eval_runner.format_summary(rows)
+        self.assertNotIn("Excluded", table)
+
+    def test_summary_lists_unresolved_error_rows_only(self) -> None:
+        rows = [
+            eval_runner.ResultRow("stock-pi", "t1", 1, False, 1.0, 0, 0, "error"),
+            eval_runner.ResultRow("stock-pi", "t1", 1, True, 5.0, 10, 5, "passed"),
+            eval_runner.ResultRow("custom", "t2", 2, False, 1.0, 0, 0, "error"),
+        ]
+        table = eval_runner.format_summary(rows)
+        self.assertIn("Note: Excluded 1 error row(s): custom/t2#pass2.", table)
+        self.assertNotIn("stock-pi/t1#pass1", table)
 
 
 class JsonlUsageAndStatusTests(unittest.TestCase):

@@ -271,6 +271,7 @@ def stage_grading_dir(
     shutil.copytree(
         candidate_repo,
         repo_dst,
+        symlinks=True,
         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", ".git", ".pi"),
     )
     if plant_files:
@@ -278,6 +279,7 @@ def stage_grading_dir(
     shutil.copytree(
         task_dir / "tests",
         tests_dst,
+        symlinks=True,
         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc"),
     )
     shutil.copy2(task_dir / "test_hidden.sh", sh_dst)
@@ -679,7 +681,7 @@ def _check_single_task(
                 shim_dir=shim_dir,
             )
             body = pytest_summary_body(res.output)
-            outcome_ok = _all_tests_passed(body) if expected_code == 0 else body is not None
+            outcome_ok = _all_tests_passed(body) if expected_code == 0 else _has_failed_tests(body)
             cand_ok = (
                 res.exit_code == expected_code
                 and outcome_ok
@@ -694,7 +696,7 @@ def _check_single_task(
                 ok = False
                 if not outcome_ok:
                     print(
-                        f"  - expected {'all tests passed' if expected_code == 0 else 'a pytest summary line'}, "
+                        f"  - expected {'all tests passed' if expected_code == 0 else 'failing tests'}, "
                         f"got: {res.summary}"
                     )
 

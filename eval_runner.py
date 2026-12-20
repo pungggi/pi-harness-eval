@@ -664,14 +664,26 @@ def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
 def rewrite_clean_results(
     results_path: Path, rows: Sequence[ResultRow], secret: Optional[str] = None
 ) -> None:
-    """Rewrite results CSV cleanly after dropping a torn trailing line."""
-    with results_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle, lineterminator="\n")
-        writer.writerow(CSV_COLUMNS)
-        for row in rows:
-            writer.writerow(_format_csv_row(row, secret))
-        handle.flush()
-        os.fsync(handle.fileno())
+    """Rewrite results CSV cleanly and atomically after dropping a torn trailing line."""
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(results_path.parent),
+        prefix=f".{results_path.name}.",
+        suffix=".tmp",
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(CSV_COLUMNS)
+            for row in rows:
+                writer.writerow(_format_csv_row(row, secret))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, results_path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def append_result_row(
@@ -836,6 +848,11 @@ def classify_grade_outcome(timed_out: bool, returncode: int) -> str:
 def format_summary(rows: Sequence[ResultRow]) -> str:
     """Format the Markdown summary table and excluded error note."""
     stats_map: dict[str, dict[str, Any]] = {}
+    completed_keys = {
+        (row.setup, row.task, row.pass_num)
+        for row in rows
+        if row.status in COMPLETED_STATUSES
+    }
     error_rows: list[ResultRow] = []
 
     for row in rows:
@@ -864,7 +881,8 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             else:
                 bucket["total_cost_usd"] += row.cost_input_usd + row.cost_output_usd
         elif row.status == "error":
-            error_rows.append(row)
+            if (row.setup, row.task, row.pass_num) not in completed_keys:
+                error_rows.append(row)
 
     all_stats = [
         SetupStats(
@@ -967,15 +985,23 @@ def _host_user_args() -> list[str]:
     return []
 
 
-def _bind_mount_arg(src: Path, target: str, readonly: bool = False) -> str:
-    arg = f"type=bind,src={src.resolve()},target={target}"
+def _bind_mount_arg(
+    src: Path, target: str, readonly: bool = False, resolve: bool = True
+) -> str:
+    src_str = str(src.resolve()) if resolve else str(src)
+    arg = f"type=bind,src={src_str},target={target}"
     if readonly:
         arg += ",readonly"
     return arg
 
 
 def build_hook_command(
-    container_name: str, setup_dir: Path, agent_dir: Path, image: str
+    container_name: str,
+    setup_dir: Path,
+    agent_dir: Path,
+    image: str,
+    *,
+    resolve: bool = True,
 ) -> list[str]:
     """Build docker run argv for setup hook (without EVAL_API_KEY)."""
     return [
@@ -990,9 +1016,9 @@ def build_hook_command(
         "-w",
         "/pi-agent",
         "--mount",
-        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True),
+        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True, resolve=resolve),
         "--mount",
-        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False),
+        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False, resolve=resolve),
         image,
         "bash",
         "/pi-setup/hooks/setup.sh",
@@ -1008,6 +1034,8 @@ def build_agent_command(
     model_id: str,
     prompt_text: str,
     thinking: Optional[str] = None,
+    *,
+    resolve: bool = True,
 ) -> list[str]:
     """Build docker run argv for the agent container."""
     cmd = [
@@ -1024,11 +1052,11 @@ def build_agent_command(
         "-w",
         "/workspace",
         "--mount",
-        _bind_mount_arg(workspace_dir, "/workspace", readonly=False),
+        _bind_mount_arg(workspace_dir, "/workspace", readonly=False, resolve=resolve),
         "--mount",
-        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True),
+        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True, resolve=resolve),
         "--mount",
-        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False),
+        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False, resolve=resolve),
         image,
         "bash",
         "/usr/local/bin/eval-agent",
@@ -1042,7 +1070,11 @@ def build_agent_command(
 
 
 def build_grade_command(
-    container_name: str, grade_dir: Path, image: str
+    container_name: str,
+    grade_dir: Path,
+    image: str,
+    *,
+    resolve: bool = True,
 ) -> list[str]:
     """Build docker run argv for the network-isolated grading container."""
     return [
@@ -1057,7 +1089,7 @@ def build_grade_command(
         "-w",
         "/grade",
         "--mount",
-        _bind_mount_arg(grade_dir, "/grade", readonly=True),
+        _bind_mount_arg(grade_dir, "/grade", readonly=True, resolve=resolve),
         image,
         "bash",
         "/grade/test_hidden.sh",
@@ -1108,17 +1140,73 @@ def parse_list_models_output(output: str, model_id: str) -> bool:
     return False
 
 
-def capture_pi_version(image: str) -> str:
-    """Capture 'pi --version' inside the image; return '' if the call fails."""
-    cname = f"pi-eval-ver-{uuid.uuid4().hex[:8]}"
-    try:
-        proc = subprocess.run(
-            [_docker_bin(), "run", "--rm", "--name", cname, image, "pi", "--version"],
+def _run_docker_captured(
+    cmd: list[str],
+    container_name: str,
+    timeout: int,
+    tracker: Optional[ActiveContainerTracker] = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a short docker container while registering it with *tracker* if given."""
+    if tracker is None:
+        return subprocess.run(
+            cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
             check=False,
+        )
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    tracker.set(container_name, proc)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
+    except subprocess.TimeoutExpired:
+        docker_kill_container(container_name)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=5)
+        tracker.set(None, None)
+        raise
+    except BaseException:
+        tracker.cleanup()
+        tracker.set(None, None)
+        raise
+    else:
+        tracker.set(None, None)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def capture_pi_version(
+    image: str,
+    tracker: Optional[ActiveContainerTracker] = None,
+) -> str:
+    """Capture 'pi --version' inside the image; return '' if the call fails."""
+    cname = f"pi-eval-ver-{uuid.uuid4().hex[:8]}"
+    try:
+        proc = _run_docker_captured(
+            [_docker_bin(), "run", "--rm", "--name", cname, image, "pi", "--version"],
+            cname,
+            timeout=30,
+            tracker=tracker,
         )
     except subprocess.TimeoutExpired:
         docker_kill_container(cname)
@@ -1136,6 +1224,7 @@ def run_preflight(
     model_id: str,
     template_path: Optional[Path],
     api_key: str,
+    tracker: Optional[ActiveContainerTracker] = None,
 ) -> str:
     """Verify Docker daemon, image, absence of running eval containers, and model.
 
@@ -1223,14 +1312,7 @@ def run_preflight(
             "eval",
         ]
         try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            proc = _run_docker_captured(cmd, cname, timeout=60, tracker=tracker)
         except subprocess.TimeoutExpired as exc:
             docker_kill_container(cname)
             raise ConfigError("Preflight model check timed out") from exc
@@ -1243,7 +1325,7 @@ def run_preflight(
                 f"Preflight check failed: eval/{model_id} not listed by pi --list-models eval.\n{combined}"
             )
 
-    return capture_pi_version(image)
+    return capture_pi_version(image, tracker=tracker)
 
 
 class ActiveContainerTracker:
@@ -1499,10 +1581,36 @@ def execute_single_run(
                 pi_version=pi_version,
             )
 
-        grade_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(workspace_dir, grade_dir / "repo")
-        shutil.copytree(task_dir / "tests", grade_dir / "tests")
-        shutil.copy2(task_dir / "test_hidden.sh", grade_dir / "test_hidden.sh")
+        try:
+            grade_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(workspace_dir, grade_dir / "repo", symlinks=True)
+            shutil.copytree(task_dir / "tests", grade_dir / "tests", symlinks=True)
+            shutil.copy2(task_dir / "test_hidden.sh", grade_dir / "test_hidden.sh")
+        except (OSError, shutil.Error) as exc:
+            with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
+                gf.write(
+                    scrub_secret(
+                        f"[eval_runner] Failed to stage grading directory: {exc}\n",
+                        api_key,
+                    )
+                )
+            return ResultRow(
+                setup=spec.setup,
+                task=spec.task,
+                pass_num=spec.pass_num,
+                passed=False,
+                duration_sec=duration_sec,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                status="error",
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                first_prompt_tokens=usage.first_prompt_tokens,
+                cost_input_usd=cost_in,
+                cost_output_usd=cost_out,
+                model=model_id,
+                pi_version=pi_version,
+            )
 
         grade_name = make_container_name("grade", spec.setup, spec.task, spec.pass_num)
         grade_cmd = build_grade_command(grade_name, grade_dir, image)
@@ -1604,6 +1712,7 @@ def run_dry_run(
                 setup_dir,
                 Path("<fresh-agent-dir>"),
                 image,
+                resolve=False,
             )
             print(f"  hook:  {scrub_secret(_format_cmd_for_display(hook_cmd), api_key)}")
         agent_cmd = build_agent_command(
@@ -1615,6 +1724,7 @@ def run_dry_run(
             model_id,
             prompts[spec.task],
             thinking=thinking,
+            resolve=False,
         )
         print(
             f"  agent: {scrub_secret(_format_cmd_for_display(agent_cmd, prompts[spec.task]), api_key)}"
@@ -1623,6 +1733,7 @@ def run_dry_run(
             make_container_name("grade", spec.setup, spec.task, spec.pass_num, "dryrun"),
             Path("<grade-staging>"),
             image,
+            resolve=False,
         )
         print(f"  grade: {scrub_secret(_format_cmd_for_display(grade_cmd), api_key)}")
 
@@ -1788,17 +1899,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(format_summary(existing_rows))
             return 0
 
-        pi_version = run_preflight(
-            image=args.image,
-            base_url=base_url,
-            model_id=model_id,
-            template_path=args.models_template,
-            api_key=api_key,
-        )
-
-        if had_torn_last_line:
-            rewrite_clean_results(args.results, existing_rows, secret=api_key)
-
         tracker = ActiveContainerTracker()
         prev_sigterm = None
         if hasattr(signal, "SIGTERM"):
@@ -1808,6 +1908,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         had_error = False
         try:
+            pi_version = run_preflight(
+                image=args.image,
+                base_url=base_url,
+                model_id=model_id,
+                template_path=args.models_template,
+                api_key=api_key,
+                tracker=tracker,
+            )
+
+            if had_torn_last_line:
+                rewrite_clean_results(args.results, existing_rows, secret=api_key)
+
             for spec in pending:
                 print(
                     f"Running {spec.setup} / {spec.task} / pass {spec.pass_num}...",

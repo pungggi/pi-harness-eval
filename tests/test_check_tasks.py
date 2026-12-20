@@ -109,6 +109,26 @@ class TestCheckTasksLint(unittest.TestCase):
             self.assertFalse((grade_dir / "prompt.txt").exists())
             self.assertFalse((grade_dir / "repo" / "__pycache__").exists())
 
+    def test_stage_grading_dir_preserves_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            task = tmp_path / "task"
+            shutil.copytree(FIXTURES_DIR / "valid_task", task)
+            outside = tmp_path / "outside.txt"
+            outside.write_text("host data", encoding="utf-8")
+            try:
+                (task / "repo" / "valid_link").symlink_to(outside)
+                (task / "repo" / "dangling_link").symlink_to(tmp_path / "missing.txt")
+            except OSError as exc:
+                self.skipTest(f"symlinks not supported on this host: {exc}")
+
+            grade_dir = tmp_path / "grade"
+            grade_dir.mkdir()
+            check_tasks.stage_grading_dir(task / "repo", task, grade_dir)
+
+            self.assertTrue((grade_dir / "repo" / "valid_link").is_symlink())
+            self.assertTrue((grade_dir / "repo" / "dangling_link").is_symlink())
+
     def test_stage_planted_files_layout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -273,6 +293,52 @@ class TestSummaryStrictness(unittest.TestCase):
             check_tasks.EXPECTED_PYTEST_INVOCATION,
         )
         self.assertEqual(check_tasks.lint_task(FIXTURES_DIR / "valid_task"), [])
+
+    def test_near_miss_requires_failing_tests_not_errors_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks_root = root / "tasks"
+            sol_root = root / "solutions"
+            shutil.copytree(FIXTURES_DIR / "valid_task", tasks_root / "task_x")
+            (sol_root / "task_x" / "repo").mkdir(parents=True)
+            (sol_root / "task_x" / "near-miss-1").mkdir(parents=True)
+
+            fail_out = "=" * 20 + " 1 failed in 0.10s " + "=" * 20 + "\n"
+            pass_out = "=" * 20 + " 1 passed in 0.10s " + "=" * 20 + "\n"
+            err_out = "=" * 20 + " 1 error in 0.10s " + "=" * 20 + "\n"
+
+            def run_case(near_miss_result: "check_tasks.GradeResult") -> tuple[int, str]:
+                buf = io.StringIO()
+
+                def fake_grade(cand, task_dir, **kwargs):
+                    if cand.name == "repo" and cand.parent == sol_root / "task_x":
+                        return check_tasks.GradeResult(0, 0.1, pass_out.strip(), pass_out)
+                    if cand.name == "near-miss-1":
+                        return near_miss_result
+                    return check_tasks.GradeResult(1, 0.1, fail_out.strip(), fail_out)
+
+                with mock.patch.object(check_tasks, "_run_grade", side_effect=fake_grade):
+                    with contextlib.redirect_stdout(buf):
+                        rc = check_tasks.main([
+                            "--tasks-dir",
+                            str(tasks_root),
+                            "--solutions-dir",
+                            str(sol_root),
+                            "--mode",
+                            "pytest",
+                        ])
+                return rc, buf.getvalue()
+
+            rc_err, out_err = run_case(
+                check_tasks.GradeResult(1, 0.1, err_out.strip(), err_out)
+            )
+            self.assertNotEqual(rc_err, 0)
+            self.assertIn("expected failing tests", out_err)
+
+            rc_fail, out_fail = run_case(
+                check_tasks.GradeResult(1, 0.1, fail_out.strip(), fail_out)
+            )
+            self.assertEqual(rc_fail, 0, out_fail)
 
 
 if __name__ == "__main__":

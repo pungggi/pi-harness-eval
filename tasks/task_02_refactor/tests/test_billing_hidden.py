@@ -270,3 +270,77 @@ def test_build_billing_report_combined() -> None:
             "EU": {"count": 1, "total_cents": 5000},
         },
     }
+
+
+def _patch_pricing_helper(
+    monkeypatch: pytest.MonkeyPatch,
+    pricing: object,
+    consumer: object,
+    helper_name: str,
+    replacement: object,
+) -> None:
+    original = getattr(pricing, helper_name)
+    monkeypatch.setattr(pricing, helper_name, replacement)
+    for attr_name, attr_value in list(vars(consumer).items()):
+        if attr_value is original:
+            monkeypatch.setattr(consumer, attr_name, replacement)
+
+
+def test_invoicing_delegates_to_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+    pricing = _import_pricing()
+    invoicing = importlib.import_module("billing.invoicing")
+    discount_calls: list[tuple[int, str | None]] = []
+    tax_calls: list[tuple[int, str]] = []
+
+    def fake_discount(subtotal_cents: int, coupon_code: str | None) -> int:
+        discount_calls.append((subtotal_cents, coupon_code))
+        return 111
+
+    def fake_tax(taxable_cents: int, region: str) -> int:
+        tax_calls.append((taxable_cents, region))
+        return 222
+
+    _patch_pricing_helper(monkeypatch, pricing, invoicing, "compute_discount", fake_discount)
+    _patch_pricing_helper(monkeypatch, pricing, invoicing, "compute_tax", fake_tax)
+
+    res = calculate_invoice_total(
+        [LineItem(sku="item", unit_price_cents=1000, quantity=1)],
+        region="US",
+        coupon_code="SAVE10",
+    )
+    assert discount_calls == [(1000, "SAVE10")]
+    assert tax_calls and tax_calls[-1] == (889, "US")
+    assert res == {
+        "subtotal_cents": 1000,
+        "discount_cents": 111,
+        "tax_cents": 222,
+        "total_cents": 1111,
+    }
+
+
+def test_subscriptions_delegates_to_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+    pricing = _import_pricing()
+    subscriptions = importlib.import_module("billing.subscriptions")
+    discount_calls: list[tuple[int, str | None]] = []
+    tax_calls: list[tuple[int, str]] = []
+
+    def fake_discount(subtotal_cents: int, coupon_code: str | None) -> int:
+        discount_calls.append((subtotal_cents, coupon_code))
+        return 137
+
+    def fake_tax(taxable_cents: int, region: str) -> int:
+        tax_calls.append((taxable_cents, region))
+        return 249
+
+    _patch_pricing_helper(monkeypatch, pricing, subscriptions, "compute_discount", fake_discount)
+    _patch_pricing_helper(monkeypatch, pricing, subscriptions, "compute_tax", fake_tax)
+
+    res = calculate_renewal_charge(1000, 2, region="EU", coupon_code="SAVE20")
+    assert discount_calls == [(2000, "SAVE20")]
+    assert tax_calls and tax_calls[-1] == (1863, "EU")
+    assert res == {
+        "subtotal_cents": 2000,
+        "discount_cents": 137,
+        "tax_cents": 249,
+        "total_cents": 2112,
+    }
