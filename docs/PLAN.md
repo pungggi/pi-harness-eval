@@ -504,6 +504,7 @@ Adopted in v1 (small, non-breaking):
 | R8 | Two-tier model matrix | same setups and tasks on a small cheap model and on a frontier model; results and summary grouped by model; the resume key gains the model | M | v2 | backlog; the `model` and `pi_version` columns ship in v1 |
 | R9 | Submission format | a setup is a plain copy of `~/.pi/agent` without `auth.json`, sessions, `npm/` and `tmp/`, plus an optional `hooks/setup.sh` that installs pinned packages (`pi --agent-dir /pi-agent update`) | S | v1 docs | done in README |
 | R10 | Confidence intervals | a 95 % Wilson interval next to Pass Rate in the summary table, and a per-task line with the lowest and highest number of passed runs | S | v1.1 | maintainer decision of 2026-12-20; contract in `docs/PLAN-v1.1.md` section 3.8 |
+| R11 | Warm-repo track | a sequence of related tasks in one workspace across compactions, measuring whether setups that index or remember avoid repeated mistakes; metrics: pass rate over the sequence, lines changed per task, repeated-mistake count | L | v2 | the suite is a cold-start evaluation by design (README, "Reading the numbers"); no code before the maintainer decides |
 
 Further reading (cited in the README):
 
