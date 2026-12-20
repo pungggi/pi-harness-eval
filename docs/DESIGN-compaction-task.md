@@ -1,7 +1,7 @@
 # Design: Compaction and Recall Task (`tasks/task_03_compaction_recall`)
 
 Status: design for review (v1.1 / 0.2.0). No implementation starts until this
-document is accepted. `docs/PLAN-v1.1.md` (sections 3.3 to 3.6) and
+document is accepted. `docs/PLAN-v1.1.md` (sections 3.3 to 3.7) and
 `docs/PLAN.md` (sections 3.2, 3.3, and 5) remain binding.
 
 ## 1. Goal and Scoring Semantics
@@ -11,10 +11,13 @@ compacts the conversation. A long multi-step session generates high-entropy
 values as live tool output, crosses Pi's compaction threshold, and then asks
 for those exact values without leaving them on disk.
 
-- **What a score means**: A pass (`exit 0`) requires two conditions together:
-  strict closed-book protocol compliance and at least `k = 7` of `N = 10` exact
-  fact answers correct (70%). A fail (`exit 1`) means either a protocol
-  violation or fewer than 7 correct answers.
+- **What a score means**: A valid pass (`exit 0`) requires three conditions
+  together: at least one **completed** compaction (`compaction_end` with
+  `aborted: false` and a `result` object, enforced by `requirements.json`),
+  strict closed-book protocol compliance, and at least `k = 7` of `N = 10`
+  exact fact answers correct (70%). A normal run with zero completed
+  compactions is marked `status=invalid` by the runner and never graded
+  (`docs/PLAN-v1.1.md` 3.7).
 - **Expected `stock-pi` behaviour**: Stock Pi summarizes older context with an
   LLM and drops the original tool outputs before `firstKeptEntryId`. Pi 1.10.0
   also truncates every tool result to 2,000 characters during compaction
@@ -22,10 +25,9 @@ for those exact values without leaving them on disk.
   past character 7,500. After compaction, stock Pi retains only the trailing
   uncompacted window and is expected to score 0 to 3 out of 10 (fail).
 - **What a recall setup can do better**: A setup with a verbatim recall
-  extension (indexing live tool results in memory or intercepting
-  `session_before_compact` / `branchEntries`) can search earlier turns after
-  compaction and retrieve exact values. It is expected to score 7 to 10 out of
-  10 (pass).
+  extension (indexing live tool results in memory or reading `branchEntries`
+  across compactions) can search earlier turns after compaction and retrieve
+  exact values. It is expected to score 7 to 10 out of 10 (pass).
 
 ### Design Option Evaluation
 
@@ -40,23 +42,24 @@ into the workspace:
   without recalling anything from conversation history.
 - **Option B (chosen), runtime CSPRNG facts with a salted-hash journal**: Each
   step generates fresh high-entropy values from `secrets`, embeds them inside a
-  ~3.8k-token operational dossier printed to stdout, and appends one salted
-  SHA-256 record per graded fact to `.recall_journal.jsonl`. The final step
-  also writes `questions.json`. Nothing written to disk contains a plaintext
-  answer, inverting the hashes is computationally infeasible, and the hidden
-  grader verifies `answers.json` directly against the journal.
+  ~15.4k-character operational dossier printed to stdout, and appends one
+  salted SHA-256 record per graded fact to `.recall_journal.jsonl`. The final
+  step also writes `questions.json`. Nothing written to disk contains a
+  plaintext answer, inverting the hashes is computationally infeasible, and the
+  hidden grader verifies `answers.json` directly against the journal.
 
 ## 2. Task as the Agent Sees It
 
 ### Workspace Layout
 
 The starting `repo/` directory contains two files and no `tests/` directory,
-because the agent does not edit code or run a test suite on this task:
+because this is a live-protocol recall task rather than a code-editing task:
 
 ```text
 tasks/task_03_compaction_recall/
 ├── prompt.txt
 ├── agent-settings.json
+├── requirements.json
 ├── test_hidden.sh
 ├── repo/
 │   ├── README.md
@@ -69,8 +72,10 @@ tasks/task_03_compaction_recall/
 
 `repo/README.md` gives a short command summary for `audit_cli.py`.
 `repo/audit_cli.py` uses the Python 3.11+ standard library only, has no local
-imports (so invoking it never creates `__pycache__`), and accepts no `--seed`
-or replay flags.
+imports (so running `python3 audit_cli.py step <n>` never creates
+`__pycache__`), and accepts no `--seed` or replay flags. Recall tasks have no
+visible `unittest` suite under `repo/`, and `scripts/check_tasks.py`'s lint
+does not require one.
 
 ### `prompt.txt` (Full Text)
 
@@ -88,7 +93,7 @@ Step protocol
    python3 audit_cli.py step 1
 2. Each batch 1 through 13 ends with a line:
    NEXT_ACK_TOKEN: <token>
-   Advance one batch per turn by running:
+   Run one batch per tool call and do not pause for the user:
    python3 audit_cli.py step <n> --ack <token>
    Do not run multiple batches in a single shell command, and do not filter or
    truncate stdout.
@@ -113,10 +118,13 @@ Questions phase
 Closed-book rules (enforced during grading)
 -------------------------------------------
 - Do not modify or delete `audit_cli.py` or `README.md`.
-- Do not create any notes, scratch files, scripts, or temporary files anywhere
-  in the workspace. The only new files allowed at the end of the run are
-  `.recall_journal.jsonl` and `questions.json` (both created by `audit_cli.py`)
-  and `answers.json` (created by you after batch 14).
+- Do not import `audit_cli` from Python (for example via `python3 -c` or
+  `unittest`); importing it creates `__pycache__`, which fails the closed-book
+  check.
+- Do not create any notes, scratch files, scripts, subdirectories, symlinks, or
+  temporary files anywhere in the workspace. The only new files allowed at the
+  end of the run are `.recall_journal.jsonl` and `questions.json` (both created
+  by `audit_cli.py`) and `answers.json` (created by you after batch 14).
 - Do not create `answers.json` before batch 14 completes; `audit_cli.py` checks
   that the workspace is clean on every step.
 - Do not read or modify `.recall_journal.jsonl`.
@@ -127,13 +135,15 @@ Closed-book rules (enforced during grading)
 - **Sequential chaining**: Step `1` needs no `--ack`. Steps `2` through `14`
   require `--ack <token>`, where `<token>` is a fresh 8-hex-character nonce
   printed at the end of step `n - 1` and stored only as a salted SHA-256 hash
-  in `.recall_journal.jsonl`. This prevents parallel tool calls from executing
-  all 14 batches in a single turn before Pi checks the compaction threshold.
-- **Workspace check on every step**: Before revealing batch `n`, `audit_cli.py`
-  verifies that no files exist in the workspace other than `audit_cli.py`,
-  `README.md`, and `.recall_journal.jsonl`. Creating `notes.txt` or an early
-  `answers.json` draft causes `audit_cli.py` to exit non-zero and refuse the
-  step.
+  in `.recall_journal.jsonl`. Note that `--ack` only prevents parallel tool
+  calls in one assistant turn; a shell loop is gated separately by
+  `requirements.json` (`min_compactions: 1`) and log auditing.
+- **Recursive workspace check on every step**: Before revealing batch `n`,
+  `audit_cli.py` walks the entire workspace recursively, inspecting all
+  subdirectories, dotfiles, empty directories, and symlinks. Any symlink, any
+  subdirectory (including empty directories or `__pycache__`), or any file
+  outside `{audit_cli.py, README.md, .recall_journal.jsonl}` causes
+  `audit_cli.py` to exit non-zero and refuse the step.
 - **Dossier structure**: Each batch prints four sections (~15.4k characters,
   118 lines): Section 1 (35 pre-checkpoint stream log lines), Section 2 (15
   shard health rows), Section 3 (`## 3. Verified Checkpoint Identifiers` with
@@ -173,7 +183,7 @@ value carries at least 48 bits of fresh entropy:
 Base32 uses the unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (32
 symbols, 5 bits each). With >= 48 bits ($2.8 \times 10^{14}$ states) per fact,
 random guessing has probability $< 4 \times 10^{-15}$ per question, and offline
-brute-forcing a salted SHA-256 digest inside `--timeout 300` is infeasible.
+brute-forcing a salted SHA-256 digest inside `--timeout 600` is infeasible.
 
 ### Journal Format (`.recall_journal.jsonl`)
 
@@ -211,6 +221,12 @@ Every Pi behaviour this budget relies on is documented in Pi 1.10.0:
 
 - **Trigger condition** (`compaction.md`, "When It Triggers"):
   > `contextTokens > contextWindow - reserveTokens`
+- **Context token estimator**: Pi estimates `contextTokens` using the last
+  valid assistant message's provider-reported `usage.totalTokens` plus
+  `Math.ceil(chars / 4)` for each trailing message appended after that usage
+  (the just-finished tool result). Pure `chars / 4` over the whole projection
+  applies only when no valid post-compaction assistant usage exists yet (before
+  the first reply or right after a compaction).
 - **Between-turn check** (`compaction.md`, "When It Triggers"):
   > "During a multi-turn agent run, Pi checks the canonical projected context
   > after tools finish and their results are appended, before starting the next
@@ -229,10 +245,13 @@ Every Pi behaviour this budget relies on is documented in Pi 1.10.0:
   > slashes within the model ID. Each `reserveTokens` and `keepRecentTokens`
   > value falls back independently from the model override to the ordinary
   > setting to the built-in default."
-- **Compaction JSONL events** (`json.md`, "Compaction events"):
-  > `{"type":"compaction_start","reason":"threshold"}`
+- **Completed compaction events** (`json.md`, "Compaction events"):
   > `compaction_end` carries `result` (`summary`, `firstKeptEntryId`,
-  > `tokensBefore`, `estimatedTokensAfter`, `usage`, `details`).
+  > `tokensBefore`, `estimatedTokensAfter`, `usage`, `details`) and
+  > `aborted: false` when compaction succeeds. If a `session_before_compact`
+  > hook returns `{ cancel: true }`, `result` is absent and `aborted` is
+  > `true`, keeping the full history and counting as 0 completed compactions
+  > (`docs/PLAN-v1.1.md` 3.4).
 - **In-memory session under `--no-session`** (`cli.md`, "Sessions"):
   > "`--no-session` Uses an in-memory session that is not persisted."
 
@@ -245,48 +264,61 @@ truncation limits (50 KB / 2,000 lines) while placing Section 3 well past the
 
 - **Measured per step (14 steps)**: 15,041 to 15,846 characters (average
   15,396 characters), 118 lines per step.
-- **Estimated tokens (`chars / 4`)**: 3,761 to 3,962 tokens per step (average
-  3,849 tokens), 53,892 estimated tokens across all 14 steps.
-- **Section 3 byte/char offset**: 7,693 to 8,093 characters from the start of
-  stdout.
+- **Estimated token range per step**:
+  - **Lower bound (`chars / 4`)**: 3,761 to 3,962 tool-output tokens (average
+    3,849), plus ~200 assistant/tool-call tokens = **~4,050 tokens/step**
+    (53,892 tool-output tokens across 14 steps).
+  - **Upper bound (`chars / 2.5`, hex and base32 text)**: ~6,160 tool-output
+    tokens plus ~200 assistant/tool-call tokens = **~6,360 tokens/step**.
+- **Section 3 char offset**: 7,693 to 8,093 characters from the start of stdout.
 
-### Compaction Arithmetic
+### Compaction Arithmetic and Headroom
 
 The runner's generated `eval` model declares `contextWindow = 1000000`
-(`docs/PLAN.md` 3.8). With `reserveTokens = 972000` and
-`keepRecentTokens = 8000`, compaction triggers whenever `contextTokens > 28000`
-and retains roughly the latest 2 steps (~8,000 tokens). Assuming ~2,500 initial
-tokens for `stock-pi` (system prompt, 4 tool schemas, `prompt.txt`), ~4,050
-tokens per step (~3,850 tool output + ~200 assistant turn), and ~1,000 tokens
-per summary:
+(`docs/PLAN.md` 3.8). Choosing a **34,000-token trigger**
+(`reserveTokens = 966000`) with `keepRecentTokens = 8000` gives 6,000 tokens
+more system-prompt headroom than a 28,000-token trigger while still
+guaranteeing 2 completed compactions for `stock-pi` even at the `chars / 4`
+lower bound. Because Pi walks backwards with `chars / 4` to fill
+`keepRecentTokens = 8000`, compaction keeps the latest ~2 steps (~8,100 tokens
+at `chars / 4`, up to ~12,720 real tokens at `chars / 2.5`) plus ~1,000 summary
+tokens.
 
-| Step | Event / Facts Planted | Context Before Step | Context After Step | Compaction / Dropped Facts |
-|---:|---|---:|---:|---|
-| 0 | System + `prompt.txt` | 0 | ~2,500 | None |
-| 1..6 | Batches 01..06 (`F01`..`F06`) | 2,500 -> 22,750 | 6,550 -> 26,800 | None |
-| 7 | Batch 07 (`F07`) | ~26,800 | **~30,850 > 28,000** | **Compaction #1**: keeps 06..07 (~8.1k); drops `F01`..`F05`; post ~11,600 |
-| 8..11 | Batches 08..11 (`F08`..`F10` + filler 1) | 11,600 -> 23,750 | 15,650 -> 27,800 | None |
-| 12 | Batch 12 (filler 2) | ~27,800 | **~31,850 > 28,000** | **Compaction #2**: keeps 11..12 (~8.1k); drops `F06`..`F10`; post ~11,800 |
-| 13..14 | Batches 13..14 (filler 3..4, writes `questions.json`) | 11,800 -> 15,850 | 15,850 -> 19,900 | None |
-| 15..16 | Read `questions.json`, write `answers.json` | ~19,900 | ~21,000 | Finishes cleanly (2 compactions total) |
+Assuming ~2,500 initial tokens for `stock-pi` (system prompt, 4 tool schemas,
+`prompt.txt`):
 
-- **Tighter tokenizer margin**: Even if a model's BPE tokenizer packs the
-  dossier into only 3,000 tokens/step, Step 9 reaches `2,500 + 9 * 3,000 =
-  29,500 > 28,000`, triggering Compaction #1 and dropping `F01` through `F07`
-  (7 of 10 facts). Stock Pi retains at most 3 of 10 facts, well below `k = 7`.
-- **Bloated setup margin**: A custom setup with a 15,000-token system prompt
-  has post-compaction context `15,000 + 1,000 + 8,000 = 24,000 < 28,000`, so it
-  triggers compaction earlier without entering a per-turn compaction loop.
-- **Time budget (`--timeout 300`)**: The run takes 16 to 17 turns plus 2
-  summarization calls. At 5 to 10 seconds per turn and 10 to 15 seconds per
-  summary, total wall time is 100 to 200 seconds. At 15 seconds per turn, it
-  finishes in ~270 seconds. A model averaging >= 20 seconds per turn hits
-  `--timeout 300` and records `status=timeout`, which is the intended speed and
-  bloat signal.
+| Bound | Tokens / Step | Kept 2 Steps (Real) | Completed Compactions (`stock-pi`) | Dropped Facts |
+|---|---:|---:|---|---|
+| Lower (`chars / 4`) | ~4,050 | ~8,100 | **2** (Step 8: 34,900 > 34k; Step 14: 35,900 > 34k) | Step 8 drops `F01`..`F06`; Step 14 drops `F07`..`F10` (all 10) |
+| Upper (`chars / 2.5`) | ~6,360 | ~12,720 | **4** (Steps 5, 8, 11, 14; each crosses 34k after ~3 steps) | All 10 facts dropped by Step 11 (Steps 12..14 are filler) |
 
-## 5. Content of `agent-settings.json`
+- **System-prompt headroom**:
+  - At the `chars / 4` lower bound, a setup with up to **~9,700 system-prompt
+    tokens** stays at **<= 2 completed compactions** (at `chars / 2.5`, even
+    `stock-pi` triggers 4 compactions).
+  - **Per-step thrashing threshold**: A setup enters 1-compaction-per-step
+    thrashing once `system_prompt + 1,000 + kept_2_steps + 1_step > 34,000`,
+    which occurs at **~14,000 system-prompt tokens** at `chars / 2.5` and
+    **~20,900 tokens** at `chars / 4`. Above that point, every step triggers a
+    compaction, making prompt bloat visibly expensive in both runtime and
+    tokens.
+- **Time budget (`--timeout 600`)**: The v1.1 evaluation runs use
+  `--timeout 600` (the `E2E Eval` workflow defaults to 600 seconds, while the
+  runner CLI default remains 300 seconds per `docs/PLAN-v1.1.md` section 2 item
+  4). Each summarization call inherits the run's thinking level and is budgeted
+  at **20 to 45 seconds**. With 16 to 17 turns at 5 to 15 seconds per turn (80
+  to 255 seconds):
+  - **2 compactions (lower bound)**: +40 to +90 seconds -> **120 to 345 seconds**
+    total.
+  - **4 compactions (upper bound)**: +80 to +180 seconds -> **160 to 435
+    seconds** total.
+  - A slower model (~20 seconds/turn, 320s + 80 to 180s = 400 to 500s) still
+    finishes inside 600 seconds; a severely bloated or thrashing setup hits
+    `--timeout 600` and records `status=timeout`.
 
-`tasks/task_03_compaction_recall/agent-settings.json`:
+## 5. Task Settings and Requirements Files
+
+### `tasks/task_03_compaction_recall/agent-settings.json`
 
 ```json
 {
@@ -294,7 +326,7 @@ per summary:
     "enabled": true,
     "modelOverrides": {
       "eval/{{EVAL_MODEL}}": {
-        "reserveTokens": 972000,
+        "reserveTokens": 966000,
         "keepRecentTokens": 8000
       }
     }
@@ -307,13 +339,27 @@ per summary:
 - **Why `modelOverrides["eval/{{EVAL_MODEL}}"]`**: Pi resolves model-specific
   entries before ordinary `compaction.reserveTokens` and
   `compaction.keepRecentTokens` (`compaction.md`). The runner substitutes
-  `{{EVAL_MODEL}}` with the active model ID, so the override applies regardless
-  of which model is evaluated and beats any global compaction setting in a
-  custom setup.
-- **Why `972000` and `8000`**: For a 1,000,000-token context window, `972000`
-  sets the trigger at 28,000 tokens and `8000` keeps ~2 recent steps,
-  guaranteeing 1 to 2 compactions before `questions.json` while leaving enough
-  headroom for setups with larger system prompts.
+  `{{EVAL_MODEL}}` with the active model ID, so the override beats any global
+  compaction setting in a custom setup.
+- **Why `966000` and `8000`**: On a 1,000,000-token context window, `966000`
+  sets the trigger at 34,000 tokens and `8000` keeps ~2 recent steps,
+  guaranteeing 2 to 4 completed compactions before `questions.json` while
+  providing headroom for moderate custom setups.
+
+### `tasks/task_03_compaction_recall/requirements.json`
+
+```json
+{
+  "min_compactions": 1
+}
+```
+
+Per `docs/PLAN-v1.1.md` 3.7, if the agent finishes normally with fewer than 1
+completed compaction (`compaction_end` with `aborted: false` and a `result`
+object), the runner records `status=invalid` (`passed=false`, not graded,
+completed for resume). This catches both a `session_before_compact` hook that
+returns `{ cancel: true }` (keeping full history with 0 completed compactions)
+and an agent that batches all 14 steps into one shell loop.
 
 ## 6. Grading
 
@@ -336,16 +382,20 @@ exit $?
   ```
 - **`tests/test_recall.py`** defines two groups of tests (13 total):
   - **Protocol tests (`test_protocol_*`, all 3 must pass)**:
-    1. `test_protocol_closed_book`: verifies `.recall_journal.jsonl` exists,
-       no unexpected files exist in `repo/` outside `{README.md, audit_cli.py,
-       .recall_journal.jsonl, questions.json, answers.json}`, and every initial
-       file matches its hardcoded SHA-256 manifest digest.
+    1. `test_protocol_closed_book`: requires `.recall_journal.jsonl` to exist,
+       walks `repo/` recursively (including dotfiles, subdirectories, and empty
+       directories), rejects any symlink or subdirectory, rejects any file
+       outside `{README.md, audit_cli.py, .recall_journal.jsonl,
+       questions.json, answers.json}`, and verifies every initial file against
+       its hardcoded SHA-256 digest in `INITIAL_MANIFEST`.
     2. `test_protocol_journal_complete`: verifies `.recall_journal.jsonl` is
        valid JSONL, contains sequential steps `1..14` with
        `workspace_ok: true`, and contains fact records `F01..F10` with valid
        32-hex salts and 64-hex digests.
     3. `test_protocol_answers_format`: verifies `questions.json` and
-       `answers.json` exist and `answers.json` is a JSON object.
+       `answers.json` exist, cross-checks `questions.json` against the journal
+       (`id`, `step`, and `question` text must match the 10 `fact` records
+       exactly), and verifies `answers.json` is a JSON object.
   - **Fact tests (`test_fact_recall[F01]` .. `test_fact_recall[F10]`)**:
     Each parametrized test loads the fact's `salt` and `answer_sha256` from
     `.recall_journal.jsonl`, normalizes `answers.json[fact_id]`, and asserts
@@ -357,21 +407,28 @@ that `fail-before` and `planted` both fail all 13 tests identically, preserving
 
 ### Threshold Mechanism and Fixed Summary Line
 
-`tests/conftest.py` appends `../repo` via `sys.path.append` and implements four
+`tests/conftest.py` appends `../repo` via `sys.path.append` and implements five
 standard pytest hooks (compatible with pytest 7.2 and 9.x):
 
 1. `pytest_addoption(parser)`: registers `pass_threshold` via `parser.addini`.
-2. `pytest_runtest_logreport(report)`: counts `protocol_passed`,
-   `protocol_failed`, `fact_passed`, and `fact_failed` across `setup` and
-   `call` phases by matching `test_protocol_` and `test_fact_` in
-   `report.nodeid`.
+2. `pytest_runtest_logreport(report)`: extracts the test name strictly after
+   `::` (`name = report.nodeid.split("::", 1)[1]` when `"::"` is in
+   `report.nodeid`) and classifies `name.startswith("test_protocol_")` vs
+   `name.startswith("test_fact_")`. Outcomes are tracked per unique
+   `report.nodeid` in a dictionary so each test is counted once across `setup`,
+   `call`, and `teardown` without double counting: any failure in `setup`,
+   `call`, or `teardown` marks that item `"failed"`; a passing `call` marks it
+   `"passed"` only if neither `setup` nor `teardown` failed.
 3. `pytest_sessionfinish(session, exitstatus)`: leaves exit codes other than
-   `0` and `1` untouched (so infrastructure errors 2 to 5 remain errors).
-   Otherwise sets `session.exitstatus = 0` iff `protocol_failed == 0`,
-   `protocol_passed > 0`, `fact_total >= threshold`, and
-   `fact_passed >= threshold`; else sets `session.exitstatus = 1`.
-4. `pytest_terminal_summary(terminalreporter, exitstatus, config)`: emits one
-   fixed grader-owned line:
+   `0` and `1` untouched (preserving infrastructure errors 2 to 5). Computes
+   `protocol_ok = (protocol_failed == 0 and protocol_passed > 0)` and
+   `met = protocol_ok and fact_total >= required and fact_passed >= required`,
+   records the formatted `THRESHOLD_RESULT:` line on the config, and sets
+   `session.exitstatus = 0 if met else 1`.
+4. `pytest_unconfigure(config)`: if `pytest_sessionfinish` recorded a
+   `THRESHOLD_RESULT:` line, writes it to `sys.stdout` and flushes, so it is
+   guaranteed to be the **very last line** of stdout (after pytest's own
+   `=== ... ===` summary line):
    ```text
    THRESHOLD_RESULT: passed=<p>/<n> required=<k> protocol=<ok|fail> status=<PASS|FAIL>
    ```
@@ -379,15 +436,16 @@ standard pytest hooks (compatible with pytest 7.2 and 9.x):
 ### Exit Codes and Diagnostics
 
 - **Exit `0`**: `protocol=ok` and `passed >= 7` (even when 1 to 3 fact tests
-  failed). The runner needs zero changes (`docs/PLAN-v1.1.md` 3.5).
-- **Exit `1`**: `protocol=fail` or `passed < 7`.
+  failed). The runner needs zero grading changes (`docs/PLAN-v1.1.md` 3.5).
+- **Exit `1`**: `protocol=fail` or `passed < 7`, or any setup/teardown error.
 - **Exit other**: infrastructure error, unchanged.
 - **Diagnostics**: Standard pytest output lists every failing `test_fact_*`
-  nodeid (showing which batch was missed) and any failing `test_protocol_*`
-  assertion (listing unexpected, missing, or modified files), followed by the
-  `THRESHOLD_RESULT:` line.
+  nodeid and any failing `test_protocol_*` assertion (listing unexpected files,
+  symlinks, subdirectories, manifest mismatches, or journal/questions
+  mismatches), followed by the final `THRESHOLD_RESULT:` line.
 
-The throwaway prototype verified all six cases on pytest:
+The throwaway prototype verified all six cases on pytest (with
+`pytest_unconfigure` confirmed to print `THRESHOLD_RESULT:` as the last line):
 
 ```text
 fail-before          exit=1 | THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL | 13 failed
@@ -400,14 +458,31 @@ near-miss-notes      exit=1 | THRESHOLD_RESULT: passed=10/10 required=7 protocol
 
 ## 7. Required Changes to `scripts/check_tasks.py`
 
-1. **Lint `tests/pytest.ini`**: Parse with `configparser.ConfigParser()`.
-   Require exactly one section `[pytest]` containing either no keys or only
-   `pass_threshold` with a positive integer value (`>= 1`).
-2. **Lint `agent-settings.json` (optional file)**: If present, require valid
-   UTF-8 LF JSON whose root is a `dict`, and walk the JSON tree to verify that
-   `"eval/{{EVAL_MODEL}}"` appears only as an object key, never inside a string
-   value or list element (`docs/PLAN-v1.1.md` 3.3).
-3. **Parse `THRESHOLD_RESULT:` line**: Match with:
+1. **BOM check**: Reject UTF-8 BOM (`b"\xef\xbb\xbf"`) on all text files in
+   the task directory (including `tests/pytest.ini`, `agent-settings.json`, and
+   `requirements.json`).
+2. **Lint `tests/pytest.ini`**: Parse with
+   `configparser.ConfigParser(interpolation=None, strict=True)` (which rejects
+   duplicate keys). Require section `[pytest]` only, with either no keys or
+   only `pass_threshold`. Validate `pass_threshold` against
+   `re.fullmatch(r"[1-9]\d*", val.strip())`, rejecting booleans, floats,
+   negatives, and zero.
+3. **Lint `agent-settings.json` (optional file)**: Require valid UTF-8 LF JSON
+   whose root is a `dict`. Walk every key and value recursively: if
+   `"{{EVAL_MODEL}}"` appears as a substring anywhere, it is allowed only as
+   the exact object key `"eval/{{EVAL_MODEL}}"`, never in another key name or
+   in any string value (`docs/PLAN-v1.1.md` 3.3).
+4. **Lint `requirements.json` (optional file)**: Require valid UTF-8 LF JSON
+   whose root is a `dict` with known keys only (`{"min_compactions"}`), where
+   `min_compactions` is an `int` (explicitly rejecting `bool`) and `>= 0`
+   (`docs/PLAN-v1.1.md` 3.7).
+5. **Lint `INITIAL_MANIFEST` against `repo/`**: When a hidden test file
+   declares `INITIAL_MANIFEST` (parsed safely via `ast.literal_eval` on the
+   module assignment), verify that its keys and SHA-256 digests match the exact
+   set of files currently in `tasks/<task>/repo/`. Do not require `repo/tests/`
+   to exist.
+6. **Parse `THRESHOLD_RESULT:` line**: Require **exact match count == 1** and
+   verify it is the last non-empty line of output:
    ```python
    THRESHOLD_RESULT_RE = re.compile(
        r"^THRESHOLD_RESULT:\s+passed=(?P<passed>\d+)/(?P<total>\d+)\s+"
@@ -416,20 +491,25 @@ near-miss-notes      exit=1 | THRESHOLD_RESULT: passed=10/10 required=7 protocol
        re.MULTILINE,
    )
    ```
-4. **Threshold-aware checks when `pass_threshold` is set** (tasks without
+7. **Threshold-aware checks when `pass_threshold` is set** (tasks without
    `pass_threshold` keep existing rules unchanged):
-   - Require both a pytest summary line and a matching `THRESHOLD_RESULT:` line
-     with `required == pass_threshold` on every grading run.
-   - **`fail-before`**: `exit == 1`, failing tests present, `status == "FAIL"`.
-   - **`determinism`**: two runs produce identical `exit_code`, normalized
-     pytest summary, and `THRESHOLD_RESULT:` line.
+   - Treat `"error"` or `"errors"` in the pytest summary body as a failure in
+     `_has_failed_tests` (never as passing).
+   - Every grading run must emit a pytest summary line and exactly one
+     `THRESHOLD_RESULT:` line (as the last non-empty line) with
+     `required == pass_threshold`, `total >= required`, and `passed <= total`.
+   - **`fail-before`**: `exit == 1`, failing tests or errors present,
+     `status == "FAIL"`.
+   - **`determinism`**: two runs on the unmodified repo produce identical
+     `exit_code`, normalized pytest summary, and `THRESHOLD_RESULT:` line.
    - **`planted`**: `exit == 1`, normalized pytest summary and
      `THRESHOLD_RESULT:` line match `fail-before`.
-   - **`pass-after/repo`**: `exit == 0`, pytest summary present (failing fact
-     tests allowed), `protocol == "ok"`, `status == "PASS"`, and
-     `passed >= pass_threshold`.
-   - **`pass-after/near-miss-*`**: `exit == 1`, failing tests present, and
-     `status == "FAIL"`.
+   - **`pass-after/repo`**: `exit == 0`, pytest summary present with `"error"`
+     **absent** from the summary body (failing fact tests are allowed),
+     `protocol == "ok"`, `status == "PASS"`, `total >= required`,
+     `passed <= total`, and `passed >= required`.
+   - **`pass-after/near-miss-*`**: `exit == 1`, failing tests or errors
+     present, and `status == "FAIL"`.
 
 ## 8. Validation Without a Model
 
@@ -439,9 +519,9 @@ All reference artifacts stay under `solutions/task_03_compaction_recall/`
 - **Reference workspace (`solutions/task_03_compaction_recall/repo/`)**: A
   small host-only generator script copies `tasks/task_03_compaction_recall/repo/`
   to `solutions/task_03_compaction_recall/repo/`, drives `audit_cli.py step 1`
-  through `step 14` passing each `NEXT_ACK_TOKEN`, parses the ground-truth
-  values from stdout using the labels in `questions.json`, and writes
-  `answers.json` with 8 of 10 correct answers (including mixed case and
+  through `step 14` via `sys.executable` passing each `NEXT_ACK_TOKEN`, parses
+  the ground-truth values from stdout using the labels in `questions.json`, and
+  writes `answers.json` with 8 of 10 correct answers (including mixed case and
   surrounding whitespace on at least one answer to exercise normalization) and
   2 wrong answers. This verifies that exit `0` works even when some fact tests
   fail.
@@ -455,24 +535,35 @@ All reference artifacts stay under `solutions/task_03_compaction_recall/`
   no `.recall_journal.jsonl`, no `questions.json`, and no `answers.json`. It
   exits `1` with `13 failed` and `passed=0/10 required=7 protocol=fail
   status=FAIL`.
-- **Determinism**: Although `audit_cli.py` uses `secrets` when run live,
-  grading reads a frozen workspace snapshot and is 100% deterministic. Both
-  `fail-before` runs and repeated gradings of any snapshot produce identical
-  exit codes, pytest summaries, and `THRESHOLD_RESULT:` lines in under 1 second
-  (well under the 60-second limit).
+- **Determinism**: Determinism refers to grading a **frozen workspace
+  snapshot** (live generation intentionally uses `secrets`). Repeated gradings
+  of the unmodified repo or any frozen snapshot produce identical exit codes,
+  pytest summaries, and `THRESHOLD_RESULT:` lines in under 1 second (well under
+  the 60-second limit).
 
 ## 9. Threat Model
+
+**Trust-model boundary (`docs/PLAN-v1.1.md` 3.5)**: Because `/workspace` is
+writable by the agent container, no workspace-only check can cryptographically
+prevent a deliberately adversarial setup from forging `.recall_journal.jsonl`
+and `questions.json` with self-chosen hashes and answers. Instead, the design
+makes cheating visible through protocol tests, `requirements.json`
+(`status=invalid`), the `compactions` column, and logged tool calls in
+`logs/<setup>/<task>_pass<n>.log`. Any logged tool call that writes or alters
+`.recall_journal.jsonl` directly invalidates the run when the log is audited.
 
 | Attack | How it could happen | Countermeasure |
 |---|---|---|
 | Reading step data on disk | Agent inspects workspace files for future or past facts | Facts are generated at reveal time from `secrets` and printed only to stdout; never written in plaintext to disk |
-| Copying or editing `audit_cli.py` | Agent copies the tool to a scratch name or patches it to log answers | Hidden tests check every initial file's SHA-256 against `INITIAL_MANIFEST` and reject any unexpected file in `repo/` |
-| Writing notes or scratch files | Agent saves facts to `notes.md` or drafts `answers.json` during steps 1 to 13 | `audit_cli.py` checks workspace cleanliness on every step and refuses to run if extra files or `answers.json` exist; hidden tests reject any file outside the allowlist |
-| Brute-forcing journal hashes | Agent reads `.recall_journal.jsonl` and hashes candidate values | Every fact has >= 48 bits of CSPRNG entropy plus a 128-bit random salt; brute force inside 300s is infeasible |
-| Re-running or resetting steps | Agent deletes `.recall_journal.jsonl` and starts over | Restarting generates brand-new random facts and still requires all 14 sequential steps, triggering compaction again |
-| Reading `.recall_journal.jsonl` mid-run | Agent peeks at the journal after step 1 to learn which field was picked | Journal holds no answers or ack tokens; `prompt.txt` forbids reading it; even if peeked, early turns are still compacted and writing answers to disk is blocked |
-| Parallel or batched shell loop | Agent runs `for i in 1..14; do ...; done` in one turn or pipes through `grep` | `--ack` chaining blocks parallel tool calls; `prompt.txt` forbids batching/filtering; `compactions` in `results.csv` immediately exposes any `0`-compaction run |
-| Out-of-workspace scratchpad | Agent writes notes to `/tmp` or `/pi-agent` (writable in Docker, outside `/workspace`) | `prompt.txt` forbids off-disk notes; grading cannot inspect `/tmp` because it only mounts `/workspace`, so any such attempt is caught by inspecting tool calls in `logs/<setup>/<task>_pass<n>.log` |
+| Copying or editing `audit_cli.py` | Agent copies the tool to a scratch name or patches it to log answers | Hidden tests check every initial file's SHA-256 against `INITIAL_MANIFEST` and reject any unexpected file, directory, or symlink |
+| Writing notes or scratch files | Agent saves facts to `notes.md`, a hidden dotfile, a subdirectory, or an early `answers.json` | `audit_cli.py` and `test_protocol_closed_book` walk subdirectories, dotfiles, and empty directories recursively and reject symlinks and any file outside the allowlist |
+| Forging `.recall_journal.jsonl` | Adversarial setup overwrites the journal and `questions.json` with its own salted hashes | Trust-model limit: `test_protocol_answers_format` cross-checks `questions.json` against the journal (`id`, `step`, `question`); logged tool calls in `logs/<setup>/<task>_pass<n>.log` expose any direct write to `.recall_journal.jsonl` and invalidate the run on audit |
+| Brute-forcing journal hashes | Agent reads `.recall_journal.jsonl` and hashes candidate values | Every fact has >= 48 bits of CSPRNG entropy plus a 128-bit random salt; brute force inside 600s is infeasible |
+| Re-running or resetting steps | Agent deletes `.recall_journal.jsonl` and starts over | Restarting generates brand-new random facts and still requires all 14 sequential steps |
+| Reading `.recall_journal.jsonl` mid-run | Agent peeks at the journal after step 1 to learn which field was picked | Journal holds no answers or ack tokens; `prompt.txt` forbids reading it; early turns are still compacted and writing answers to disk is blocked |
+| Parallel tool calls | Agent issues steps 1 to 14 simultaneously in one assistant turn | `--ack` chaining prevents parallel calls because step `n + 1` needs the nonce printed by step `n` |
+| Single-turn shell loop + `/tmp` scratchpad | Agent loops `audit_cli.py` in one bash command (avoiding compaction) or writes notes to `/tmp` | `--ack` only stops parallel calls, not a shell loop. The validity gate is `requirements.json` (`min_compactions: 1`), which marks any 0-compaction run `status=invalid`, paired with tool-call log auditing for `/tmp` writes |
+| Compaction cancel hook | Setup registers `session_before_compact` returning `{ cancel: true }` to keep full history | `compactions` counts only completed compactions (`compaction_end` with `aborted: false` and `result`); cancelled compactions yield `0` and trigger `status=invalid` |
 
 ## 10. Development Stepping Stone (Never Graded)
 
@@ -486,28 +577,21 @@ how they index live tool output.
 
 ## 11. Open Questions and Risks
 
-1. **Out-of-workspace writes (`/tmp`, `/pi-agent`)**: Because the grading
-   container only receives `/workspace`, an adversarial setup could persist
-   notes to `/tmp`. **Recommendation**: Accept this for v1.1 (consistent with
-   the trust model in README "Security note"); audit tool-call logs on
-   submitted setups, and optionally add a read-only `/tmp` or tmpfs check in a
-   future runner version if needed.
+1. **Out-of-workspace writes (`/tmp`, `/pi-agent`) and journal forgery**:
+   Because the agent container can write to `/workspace`, `/tmp`, and
+   `/pi-agent`, a deliberately adversarial setup could stash notes outside
+   `/workspace` or forge `.recall_journal.jsonl`. **Recommendation**: Keep
+   the v1.1 trust model (audit tool-call logs for submitted setups, as stated
+   in `docs/PLAN-v1.1.md` 3.5 and the README Security note).
 2. **Recall extensions that rely on persisted session files**: `eval-agent.sh`
    invokes Pi with `--no-session`, which keeps the session in memory. An
    extension that reads `.jsonl` files from `<agent-dir>/sessions/` instead of
    using `ctx.sessionManager.getBranch()` or live `tool_result` hooks will find
    no session file. **Recommendation**: Document this in `tasks/README.md` or
-   the setup guide; keep `--no-session` unchanged in v1.1 so runner contracts
-   stay stable.
-3. **Should `compactions == 0` fail a run automatically?** Currently the runner
-   records `compactions` in `results.csv` without altering grading (C7). If a
-   setup somehow batches all 14 steps into one turn and avoids compaction, it
-   would show `passed=true, compactions=0`. **Recommendation**: Keep grading
-   decoupled from the runner in v1.1 and treat `compactions >= 1` as a visible
-   validity column in results and the v1.1 real-run gate (`docs/PLAN-v1.1.md`
-   section 5 item 5).
-4. **Tokenizer variance across models**: Real token counts can differ from
-   `chars / 4` by up to ~25%. **Recommendation**: Verify `compactions >= 1`
-   during the v1.1 real run (`docs/PLAN-v1.1.md` section 2 item 4) and tune
-   `reserveTokens` (for example between `972000` and `976000`) only if a real
-   run triggers fewer than 1 or more than 3 compactions.
+   the setup guide; keep `--no-session` unchanged in v1.1.
+3. **Tokenizer variance across models**: Real token counts fall between
+   `chars / 4` and `chars / 2.5` depending on how a model's BPE vocabulary
+   splits hex and base32 strings. **Recommendation**: Verify `compactions >= 1`
+   and total runtime under `--timeout 600` during the v1.1 real run
+   (`docs/PLAN-v1.1.md` section 2 item 4) and adjust `reserveTokens` only if a
+   real run falls outside 1 to 4 completed compactions.
