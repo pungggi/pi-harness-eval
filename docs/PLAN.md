@@ -510,7 +510,7 @@ Adopted in v1 (small, non-breaking):
 - **Summary**: one added column, `Cost per Solve`.
 - **README**: a rule of thumb on noise with few passes, the cache hit rate
   formula, a note on other harnesses as baselines, a Community Results table
-  with `Setup | Pass Rate | Cost per Solve | Setup`, a security note for
+  with `Setup | Pass Rate | Cost per Solve | Setup link`, a security note for
   submissions, a "Further reading" section.
 
 | # | Idea | Concrete change | Effort | Target | Status |
@@ -541,8 +541,10 @@ metrics here.
 
 ## 7. Open items
 
-- Prices for the real run: the owner may provide `EVAL_PRICE_INPUT` and
-  `EVAL_PRICE_OUTPUT`; otherwise the summary prints `n/a` for Cost per Solve.
+- Prices for the real run: the owner chose the public list price of
+  `deepseek-v4.1-flash` (LiteLLM model price catalog, 2026-12-20): input 0.30,
+  output 1.20, cache read 0.006 USD per million tokens. Cost per Solve is the
+  cost at list price; the flat-rate slot itself pays by time, not by token.
 - Windows and macOS hosts are untested for Docker (no Docker on the dev
   machine); the pure-Python parts are tested on Windows in CI.
 - A CI check with the real pi that an npm package installed by a setup hook

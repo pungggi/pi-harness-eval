@@ -19,19 +19,25 @@ Each evaluation executes strictly one container at a time (`concurrency = 1`) an
 
 ## Quickstart
 
-Build the runner image (`node:22-bookworm-slim` with Python 3.11, `python3-pytest` 7.2.1 from Debian Bookworm, and `@earendil-works/pi-coding-agent` 1.10.0 installed via `npm install -g --ignore-scripts` matching `pi`'s `containerization.md`, as version 1.10.0 defines no install scripts):
+1. **Build the runner image.** It holds `@earendil-works/pi-coding-agent` 1.10.0 (build args `PI_PACKAGE` and `PI_VERSION`), Python 3.11 and pytest 7.2 on `node:22-bookworm-slim`. pi is installed as in pi's own container recipe (`npm install -g --ignore-scripts`), which is safe because 1.10.0 declares no install scripts.
 
 ```bash
 docker build -t pi-eval-runner .
 ```
 
-Add custom setups under `setups/<name>/` (mirroring `~/.pi/agent` without `auth.json` or sessions), export your endpoint credentials, and run the suite:
+2. **Point the runner at an OpenAI-compatible endpoint.** Only `EVAL_API_KEY` is required; the other two variables show their defaults.
 
 ```bash
 export EVAL_API_KEY="your-api-key"
 export EVAL_BASE_URL="https://api.cheapestinference.com/v1"
 export EVAL_MODEL="deepseek-v4.1-flash"
+```
 
+3. **Add the setups you want to compare** under `setups/<name>/` (see [Setups](#setups)). `stock-pi` is the empty baseline and always runs first.
+
+4. **Run the suite.** The runner writes a `models.json` for the `eval` provider itself; pi does not read `OPENAI_BASE_URL`.
+
+```bash
 python3 eval_runner.py
 ```
 
@@ -94,6 +100,8 @@ Costs are optional and configured via USD-per-1-million-token environment variab
 - **Formulas**: `cost_input_usd = (input_tokens * P_input + cache_read_tokens * P_cache_read + cache_write_tokens * P_cache_write) / 1e6` and `cost_output_usd = output_tokens * P_output / 1e6`.
 - **Cache fallback rule**: Cost is known only when both `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` are set. When known, any unset cache price falls back to `EVAL_PRICE_INPUT` because cached tokens never cost more than fresh input tokens.
 - **Cost per Solve**: Total spend across all completed runs (`passed`, `failed`, and `timeout`) divided by the number of `passed` runs, so failed and timed-out runs make it rise. It prints `n/a` when prices are unset, when any completed row has an empty cost, or when zero runs passed.
+
+**Cost per Solve is the cost at the model's list price; a flat-rate subscription pays by time, not by token.** The reference run of this repository uses the public list price of `deepseek-v4.1-flash` as listed in the [LiteLLM model price catalog](https://models.litellm.ai/models/deepseek-v4.1-flash) on 2026-12-20: `EVAL_PRICE_INPUT=0.30`, `EVAL_PRICE_OUTPUT=1.20` and `EVAL_PRICE_CACHE_READ=0.006` USD per million tokens, and no cache-write price.
 
 ## Summary table
 
@@ -174,12 +182,23 @@ exit codes, and step-by-step instructions to add and validate new tasks with
 
 Other coding-agent harnesses can also serve as baselines alongside `stock-pi`.
 
-| Setup | Pass Rate | Cost per Solve | Setup |
+| Setup | Pass Rate | Cost per Solve | Setup link |
 | --- | --- | --- | --- |
+
+## How this is verified
+
+CI runs on every push and checks the parts that are easy to get wrong:
+
+- **Definition of Done 1**: the image builds, and `pi --help`, `pi --version` and every flag the runner uses exist inside it.
+- **Definition of Done 2**: both tasks fail on the unmodified repo inside a `--network none` container with exit code 1, and planted cheat files do not change that.
+- **Runner in Docker**: a stub `pi` proves the isolation without an API key: read-only setup, hidden tests unreachable, non-root user, scrubbed key, cheat, timeout and error handling, resume.
+- **Unit tests** on Python 3.11, 3.12, 3.14 and Windows.
+
+The manual `E2E Eval` workflow runs a real evaluation with the secret `EVAL_API_KEY` and uploads `results.csv` and `logs/`.
 
 ## Limitations
 
-- **No local Docker on Windows dev host**: Image builds, `shellcheck`, and Docker integration checks are verified in GitHub Actions on `ubuntu-24.04`.
+- **Docker hosts**: the Docker steps are tested in GitHub Actions on Linux only. Docker Desktop on Windows and macOS has not been exercised yet.
 - **Optional pricing input**: Cost tracking requires `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` in the environment; otherwise `Cost per Solve` reports `n/a`.
 - **No per-run token cap**: Runs are bounded by wall-clock `--timeout` rather than a hard token budget.
 
