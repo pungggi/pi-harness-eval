@@ -9,7 +9,7 @@ Each evaluation executes strictly one container at a time (`concurrency = 1`) an
 - **Preflight**: Before the first run, the runner checks that Docker answers, the image exists, no other `pi-eval-*` container is running, and `pi --offline --list-models eval` inside the image lists `eval/<EVAL_MODEL>`.
 - **Agent container**: Each `(setup, task, pass_num)` tuple gets a fresh copy of `repo/` mounted read-write at `/workspace`, the setup directory mounted read-only at `/pi-setup`, and a fresh writable agent directory at `/pi-agent` containing the generated `models.json`. The launcher copies `/pi-setup` (excluding `models.json` and `hooks/`) into `/pi-agent` and runs `pi` non-interactively.
 - **Grading container**: When the agent finishes without timeout or infrastructure error, the runner stages the agent's workspace next to the task's hidden `tests/` and `test_hidden.sh` in a read-only mount with `--network none`. Exit code `0` means `passed`, `1` means `failed`, and any other exit code means `error`.
-- **Auto-resume**: Each finished row is appended immediately to `results.csv`, flushed, and synced with `os.fsync`. Re-running skips tuples whose status is `passed`, `failed`, `timeout`, or `budget`, while retrying `error` rows.
+- **Auto-resume**: Each finished row is appended immediately to `results.csv`, flushed, and synced with `os.fsync`. Re-running skips tuples whose status is `passed`, `failed`, `timeout`, `budget`, or `invalid`, while retrying `error` rows.
 
 ## Prerequisites
 
@@ -84,7 +84,7 @@ The runner writes a 16-column CSV header once and appends one row per finished r
 - **`duration_sec`**: Wall-clock duration of the agent container in seconds (one decimal).
 - **`input_tokens`**: Sum of `usage.input` across finalized assistant messages. For `openai-completions`, `pi` already subtracts cached tokens from `input`.
 - **`output_tokens`**: Sum of `usage.output` across finalized assistant messages (includes reasoning tokens).
-- **`status`**: One of `passed`, `failed`, `timeout`, `budget`, or `error`.
+- **`status`**: One of `passed`, `failed`, `timeout`, `budget`, `invalid`, or `error`.
 - **`cache_read_tokens`**: Sum of `usage.cacheRead` across finalized assistant messages. Cache hit rate is `cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)`.
 - **`cache_write_tokens`**: Sum of `usage.cacheWrite` across finalized assistant messages.
 - **`first_prompt_tokens`**: `input + cacheRead + cacheWrite` of the first assistant message reporting `totalTokens > 0`, isolating system prompt, tool schema, and setup overhead.
@@ -92,7 +92,7 @@ The runner writes a 16-column CSV header once and appends one row per finished r
 - **`cost_output_usd`**: Output spend in USD (10 decimals), or empty when prices are unset.
 - **`model`**: Exact `EVAL_MODEL` value used for the run.
 - **`pi_version`**: Output of `pi --version` inside the image, captured once during preflight (empty if preflight was skipped or failed).
-- **`compactions`**: Count of `compaction_start` events observed in the run's JSONL stream (`0` when no compaction occurred).
+- **`compactions`**: Count of completed compactions (`compaction_end` events with `aborted: false` and a `result` object) observed in the run's JSONL stream (`0` when no compaction completed). Started-then-cancelled compactions do not count.
 
 Use one `--results` file per `EVAL_MODEL`: the v1 resume key is `(setup, task, pass_num)` and does not include the model, so switching models requires a new results file.
 
@@ -103,7 +103,7 @@ Costs are optional and configured via USD-per-1-million-token environment variab
 - **Method**: The runner computes costs strictly from its own token columns (`pi`'s `usage.cost` is ignored, and prices are never written into `models.json`).
 - **Formulas**: `cost_input_usd = (input_tokens * P_input + cache_read_tokens * P_cache_read + cache_write_tokens * P_cache_write) / 1e6` and `cost_output_usd = output_tokens * P_output / 1e6`.
 - **Cache fallback rule**: Cost is known only when both `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` are set. When known, any unset cache price falls back to `EVAL_PRICE_INPUT` because cached tokens never cost more than fresh input tokens.
-- **Cost per Solve**: Total spend across all completed runs (`passed`, `failed`, `timeout`, and `budget`) divided by the number of `passed` runs, so failed, timed-out, and over-budget runs make it rise. It prints `n/a` when prices are unset, when any completed row has an empty cost, or when zero runs passed.
+- **Cost per Solve**: Total spend across all completed runs (`passed`, `failed`, `timeout`, `budget`, and `invalid`) divided by the number of `passed` runs, so failed, timed-out, over-budget, and invalid runs make it rise. It prints `n/a` when prices are unset, when any completed row has an empty cost, or when zero runs passed.
 
 **Cost per Solve is the cost at the model's list price; a flat-rate subscription pays by time, not by token.** The reference run of this repository uses the public list price of `deepseek-v4.1-flash` as listed in the [LiteLLM model price catalog](https://models.litellm.ai/models/deepseek-v4.1-flash) on 2026-12-20: `EVAL_PRICE_INPUT=0.30`, `EVAL_PRICE_OUTPUT=1.20` and `EVAL_PRICE_CACHE_READ=0.006` USD per million tokens, and no cache-write price.
 
@@ -113,7 +113,7 @@ At the end of a run (and under `--summary-only`), the runner prints an 8-column 
 
 - **`Setup`**: Setup directory name.
 - **`Pass Rate`**: `passed / completed runs` as a percentage to one decimal (`n/a` if zero completed runs).
-- **`Runs`**: Count of completed runs (`passed`, `failed`, `timeout`, and `budget`). Any `error` rows are excluded and listed in a note below the table, alongside a `Budget overruns: N run(s).` note when any `budget` row is present.
+- **`Runs`**: Count of completed runs (`passed`, `failed`, `timeout`, `budget`, and `invalid`). Any `error` rows are excluded and listed in a note below the table, alongside notes for `budget` overruns and `invalid` runs when present.
 - **`Avg Time`**: Mean `duration_sec` over completed runs.
 - **`Timeouts`**: Count of `timeout` rows.
 - **`Avg Tokens`**: Mean `input_tokens + output_tokens` over completed runs.
@@ -126,6 +126,7 @@ At the end of a run (and under `--summary-only`), the runner prints an 8-column 
 - **`failed`**: `pi` completed normally and `test_hidden.sh` exited `1`, or grading timed out. Skipped on resume.
 - **`timeout`**: The agent container hit `--timeout` and was killed without grading. Skipped on resume.
 - **`budget`**: Streamed `usage.totalTokens` exceeded `--max-tokens` and the agent container was killed without grading. The token columns record usage measured up to the kill. Skipped on resume because an overrun is a property of the setup.
+- **`invalid`**: The agent finished normally, but its completed compaction count was below `min_compactions` in `tasks/<task>/requirements.json`. The run is not graded, counts like `failed` in the summary, and is skipped on resume.
 - **`error`**: Infrastructure or provider failure (`pi` exited non-zero, emitted no `agent_settled`, ended with `stopReason` `error` or `aborted`, ended `auto_retry_end` with `success: false`, setup hook failed, or grading exited with a code other than `0` or `1`). Retried on resume.
 
 ## Pi invocation and stock-pi
@@ -179,7 +180,9 @@ The runner starts a localhost-only capture server, runs each setup inside the im
 
 ## Reading the numbers
 
-Small pass counts carry high variance: with 3 passes over 2 tasks (6 runs total), a single run swings the pass rate by 16.7 percentage points. Treat small differences as noise, and increase `--passes` or task count before drawing conclusions.
+- **Noise at small sample sizes**: Pass rate is noisy when `n` is small. With `n` completed runs, the standard error of a pass rate near 50% is about `50 / sqrt(n)` percentage points: about 20 pp at `n = 6` and about 9 pp at `n = 30`. A difference between two setups therefore needs roughly 58 pp at `n = 6` and roughly 25 pp at `n = 30` to be more than noise.
+- **Primary signal (stable at small `n`)**: Cost per run (`cost_input_usd + cost_output_usd`), cache hit rate, and `first_prompt_tokens` vary little from run to run and measure what a setup adds to every request. A short global instruction set (system prompt, tools, skills) is the main cost driver of a setup.
+- **Secondary signal**: Pass rate, and by extension Cost per Solve (which divides by the number of solves and inherits pass-rate noise). Give the pass rate many runs or many tasks before calling a winner.
 
 The `--max-tokens` flag enforces a **context budget**, not a dollar budget. It counts every token `pi` reports in `usage.totalTokens`, cache reads included, so a cache-heavy setup hits the cap sooner even though cached tokens cost about 50 times less at list price. A cost-weighted cap (`--max-cost`) is planned for a later version and is not part of this release.
 
@@ -187,8 +190,11 @@ The `--max-tokens` flag enforces a **context budget**, not a dollar budget. It c
 
 Each benchmark task lives under `tasks/<task_id>/` and separates what the agent
 receives (`prompt.txt` and `repo/`) from hidden grading (`tests/` and
-`test_hidden.sh`). This prevents the agent from reading or modifying the
-grading suite while keeping visible `unittest` tests available inside `repo/`.
+`test_hidden.sh`). Optional `agent-settings.json` overrides Pi settings for
+the task, and optional `requirements.json` declares requirements such as
+`{"min_compactions": 1}` (runs below that count end as `invalid`). This
+prevents the agent from reading or modifying the grading suite while keeping
+visible `unittest` tests available inside `repo/`.
 
 - **`task_01_bugfix`**: Fix compound negative duration parsing in `durations.py`
   while rejecting embedded signs and whitespace after a leading sign.
