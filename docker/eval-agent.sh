@@ -14,6 +14,11 @@ if [ -d "$setup_dir" ]; then
       .|..|models.json|hooks)
         continue
         ;;
+      settings.json)
+        if [ -e "$agent_dir/settings.json" ]; then
+          continue
+        fi
+        ;;
     esac
     cp -a "$entry" "$agent_dir"/
   done
