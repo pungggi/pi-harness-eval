@@ -1,6 +1,6 @@
 # Task Validation Log
 
-Host environment: Windows, Python 3.14.0 (`C:\Python314\python.exe`),
+Host environment: Windows, Python 3.14.0 (`python.exe`),
 pytest 9.1.1 (user site-packages), Git Bash (`C:/Program Files/Git/bin/bash.exe`).
 Docker is unavailable on this host, so `--mode docker` runs later in CI.
 
