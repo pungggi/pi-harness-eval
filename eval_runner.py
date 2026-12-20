@@ -1190,6 +1190,10 @@ def _run_docker_captured(
             else:
                 docker_kill_container(container_name)
                 proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             raise
     finally:
         if tracker is not None:

@@ -7,7 +7,8 @@ a reviewed state of `main`.
 ## [0.1.0] - 2026-12-20
 
 First working version. A real run of `stock-pi` with `deepseek-v4.1-flash`
-passed both starter tasks.
+passed both starter tasks (`E2E Eval` workflow run 50672406539 in this
+repository, commit `b432840`).
 
 ### Added
 
@@ -56,4 +57,5 @@ passed both starter tasks.
 
 ### Tests
 
-- 64 unit tests and one Docker integration test with a stub pi.
+- 63 unit tests and one Docker integration test with a stub pi (64 discovered
+  in total).

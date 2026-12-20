@@ -1,6 +1,7 @@
 # Plan: pi-harness-eval v1
 
-Status: wave 0, 2026-12-20. Owner of this document: the orchestrator.
+Status: v1 complete on 2026-12-20 (waves 0 to 5). Owner of this document: the
+orchestrator.
 
 `docs/SPEC-v1.md` stays the binding specification. This plan adds what the spec
 does not define and what two parallel implementation branches must share: the
