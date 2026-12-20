@@ -34,10 +34,16 @@ Additions made by the implementation branches are merged here in wave 2.
 ## D4: Grading from a staging directory
 
 - **What**: hidden tests run with `/grade` as working directory over a copy of
-  the workspace, with `python3 -I -B -m pytest tests -p no:cacheprovider`.
+  the workspace, with `python3 -I -B -m pytest -c tests/pytest.ini --rootdir=.
+  -p no:cacheprovider tests`. `-c` names a grader-owned configuration file and
+  the only argument is the hidden tests directory.
 - **Why**: pytest must not read configuration or `conftest.py` files planted by
   the candidate, and the read-only mount must stay clean.
-- **Evidence**: review focus "no trivial cheat passes the tests".
+- **Evidence**: review focus "no trivial cheat passes the tests"; manager review
+  flag of 2026-12-20 (isolated mode ignores `PYTHONPATH`); `scripts/check_tasks.py`
+  grades a planted `conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`,
+  `tox.ini` and `sitecustomize.py` and gets the same result as the plain run
+  (`docs/TASK-VALIDATION.md`).
 
 ## D5: Event-based error detection
 
@@ -57,12 +63,14 @@ Additions made by the implementation branches are merged here in wave 2.
 
 ## D7: Appended CSV columns
 
-- **What**: `cache_read_tokens`, `cache_write_tokens`, `first_prompt_tokens`
-  after the eight specified columns.
+- **What**: `cache_read_tokens`, `cache_write_tokens`, `first_prompt_tokens`,
+  `cost_input_usd`, `cost_output_usd`, `model` and `pi_version` after the eight
+  specified columns.
 - **Why**: cache rate and prompt overhead come free from the events and answer
-  the owner's harness-challenge thread.
+  the owner's harness-challenge thread; cost per solve is an owner decision
+  (D11); model and pi version make a results file self-describing.
 - **Evidence**: manager message of 2026-12-20 (appended columns may be adopted
-  directly).
+  directly); owner decisions of 2026-12-20 on the proposal table.
 
 ## D8: Additional pi flags and container settings
 
@@ -91,3 +99,17 @@ Additions made by the implementation branches are merged here in wave 2.
 - **Why**: `--mode json` reserves stdout for events; stderr and grading output
   are needed to debug a failed run.
 - **Evidence**: pi docs `json.md`.
+
+## D11: Cost per Solve
+
+- **What**: one added summary column, `Cost per Solve`, and two appended CSV
+  columns, `cost_input_usd` and `cost_output_usd`. The runner computes costs
+  from its own token columns and optional prices (`EVAL_PRICE_INPUT`,
+  `EVAL_PRICE_OUTPUT`, `EVAL_PRICE_CACHE_READ`, `EVAL_PRICE_CACHE_WRITE`, USD
+  per million tokens). pi's `usage.cost` is not used.
+- **Why**: the owner's public Reddit reply promises cost per solve for v1; one
+  computation method keeps the numbers reproducible.
+- **Evidence**: owner decision of 2026-12-20, relayed by the manager (message
+  `01a294e5-7fb9-702c-812c-2c18592da8fd`): "v1 IS FROZEN ... ONE EXCEPTION,
+  owner-approved because his public Reddit reply promises it for v1: COST PER
+  SOLVE, minimal".

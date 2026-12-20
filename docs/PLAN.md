@@ -115,11 +115,18 @@ docker run --rm --network none --user <uid>:<gid> -w /grade \
 - **Exit code 1**: tests ran and at least one failed (pytest exit status 1).
 - **Any other code**: infrastructure error (pytest 2 to 5, missing interpreter,
   bash error). The runner records `status=error` for such a run.
-- **Inside the script**: `cd` next to the script, run the hidden suite with
-  `"${PYTHON:-python3}" -I -B -m pytest tests -p no:cacheprovider`. `-I` ignores
-  `PYTHONPATH` and user site packages, `-B` writes no bytecode, the disabled
-  cache plugin keeps the read-only mount clean. The script passes pytest's exit
-  code through unchanged.- **Why a staging directory**: the candidate's own configuration files are never
+- **Inside the script** (hardened after a manager review flag): `cd` next to the
+  script, then run
+  `"${PYTHON:-python3}" -I -B -m pytest -c tests/pytest.ini --rootdir=. -p no:cacheprovider tests`.
+  `-c` names a grader-owned configuration file (`tests/pytest.ini`, content
+  `[pytest]`), `--rootdir=.` pins the root directory to `/grade`, and the only
+  argument is the hidden tests directory. `-I` ignores `PYTHONPATH` and does not
+  put the working directory on `sys.path`, so the candidate is importable only
+  through the grader-owned `tests/conftest.py`. A `conftest.py`, `pytest.ini`,
+  `pyproject.toml`, `setup.cfg` or `sitecustomize.py` planted in `repo/` is
+  never read. `-B` writes no bytecode and the disabled cache plugin keeps the
+  read-only mount clean. The script passes pytest's exit code through unchanged.
+- **Why a staging directory**: the candidate's own configuration files are never
   on pytest's lookup path, and the hidden tests stay outside the directory the
   agent could write to.
 
@@ -147,7 +154,9 @@ Additive flags (recorded as a deviation):
 
 Environment: `EVAL_BASE_URL` (default `https://api.cheapestinference.com/v1`),
 `EVAL_MODEL` (default `deepseek-v4.1-flash`), `EVAL_API_KEY` (required unless
-`--summary-only` or `--dry-run`).
+`--summary-only` or `--dry-run`). Optional prices for cost per solve (3.5):
+`EVAL_PRICE_INPUT`, `EVAL_PRICE_OUTPUT`, `EVAL_PRICE_CACHE_READ`,
+`EVAL_PRICE_CACHE_WRITE` (USD per million tokens).
 
 Run order: setups with `stock-pi` first, then alphabetical; tasks alphabetical;
 passes 1 to N. Strictly one container at a time.
@@ -164,10 +173,10 @@ Exit codes of the runner:
 
 ### 3.5 Statuses and CSV
 
-Header (the eight specified columns keep their order, three are appended):
+Header (the eight specified columns keep their order, seven are appended):
 
 ```text
-setup,task,pass_num,passed,duration_sec,input_tokens,output_tokens,status,cache_read_tokens,cache_write_tokens,first_prompt_tokens
+setup,task,pass_num,passed,duration_sec,input_tokens,output_tokens,status,cache_read_tokens,cache_write_tokens,first_prompt_tokens,cost_input_usd,cost_output_usd,model,pi_version
 ```
 
 - **`passed`**: `true` only when `status` is `passed`, otherwise `false`.
@@ -186,6 +195,20 @@ setup,task,pass_num,passed,duration_sec,input_tokens,output_tokens,status,cache_
     assistant message that reports `totalTokens > 0`. This is the first request:
     system prompt, tool schemas and the task prompt. The prompt is identical for
     every setup, so the difference between setups is the setup's prompt overhead.
+- **Cost columns**: computed by the runner from its token columns and optional
+  prices (`docs/DEVIATIONS.md` D11). Unset or empty means "not set".
+  - Cost is known only when `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` are set.
+    Then an unset cache price falls back to the input price, because cached
+    tokens never cost more than fresh input tokens.
+  - `cost_input_usd = (input_tokens * P_input + cache_read_tokens *
+    P_cache_read + cache_write_tokens * P_cache_write) / 1e6` and
+    `cost_output_usd = output_tokens * P_output / 1e6`, formatted with 10
+    decimals. When prices are unset both fields are empty: unknown is not free.
+  - pi's `usage.cost` is not used and prices never enter `models.json`, so
+    there is exactly one method.
+- **`model`**: the `EVAL_MODEL` value of the run. **`pi_version`**: output of
+  `pi --version` inside the image, captured once in the preflight. The resume key
+  stays `(setup, task, pass_num)`, so one results file belongs to one model.
 - **`status`**: one of `passed`, `failed`, `timeout`, `error`.
   - `passed`, `failed`: pi finished normally and the hidden tests returned 0 or 1.
   - `timeout`: the agent container was killed at `--timeout`. It is not graded
@@ -215,7 +238,7 @@ line by line so a killed run still has its partial log),
 Printed at the end of a run and by `--summary-only`:
 
 ```text
-| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi |
+| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi | Cost per Solve |
 ```
 
 - **Pass Rate**: `passed / completed runs` in percent, one decimal.
@@ -228,6 +251,11 @@ Printed at the end of a run and by `--summary-only`:
   percentage points (`+16.7 pp`, `-16.7 pp`), `baseline` for `stock-pi` itself,
   `n/a` when `stock-pi` has no completed run.
 - **Sort**: Pass Rate descending, then Avg Time ascending, then name.
+- **Cost per Solve** (one added column, owner decision of 2026-12-20): sum of
+  the costs of the setup's completed runs divided by its number of passed runs,
+  formatted like `$0.0123`. `n/a` when prices are unset, when any of those rows
+  has an empty cost, or when nothing passed. Failed and timed-out runs make it
+  rise.
 
 ### 3.7 Agent and grading containers
 
@@ -323,7 +351,8 @@ default limits, so an unknown id must fail here.
   `docker run --rm pi-eval-runner pi --help` and a check that the help text
   lists `-p`, `--mode`, `--agent-dir`, `--model`, `--thinking`, `--no-session`,
   `--offline`; `pi --version` equals the `PI_VERSION` default; DoD 2 `python3
-  scripts/check_tasks.py --mode docker --image pi-eval-runner`; the image
+  scripts/check_tasks.py --mode docker --image pi-eval-runner` (includes the
+  planted-files check of 3.10); the image
   contains no task or solution file; `git ls-files --eol` shows no `CRLF`;
   `shellcheck` on every `.sh`; the stub integration test with
   `RUN_DOCKER_TESTS=1`.
@@ -331,18 +360,23 @@ default limits, so an unknown id must fail here.
 Stub integration test (no API key, no model call): `tests/stub/Dockerfile`
 builds `pi-eval-stub` from the real image with a fake `pi` first on `PATH`.
 Fixture setups under `tests/fixtures/setups/` carry a `stub-mode` file
-(`fix`, `noop`, `hang`, `error`, `crash`, `assert`). The fake pi writes canned
-JSONL events and, in `assert` mode, verifies from inside the container: the
+(`fix`, `noop`, `hang`, `error`, `crash`, `cheat`, `assert`). The fake pi writes
+canned JSONL events, plants cheat files in `cheat` mode (the hidden tests must
+still fail) and, in `assert` mode, verifies from inside the container: the
 setup is read-only, the agent dir is writable and holds the copied setup files
 and the generated `models.json` with the literal `$EVAL_API_KEY`, the hidden
-test marker is nowhere on the filesystem, the user is not root, `HOME` is
-writable, the key arrives through the environment. The test asserts the CSV
-rows, the scrubbed logs and the resume behaviour.
+test marker is nowhere on the filesystem, the user is not root (the assertion
+fails on a root host instead of passing vacuously), `/pi-agent`,
+`/pi-agent/sessions`, `/workspace` and `HOME` are writable, the key arrives
+through the environment. The test asserts the CSV rows, the scrubbed logs and
+the resume behaviour.
 
 `e2e.yml` with `workflow_dispatch`:
 
 - **Inputs**: `setups` (default `stock-pi`), `tasks` (default `all`), `passes`
-  (default `1`), `timeout` (default `300`).
+  (default `1`), `timeout` (default `300`), and the optional price inputs
+  `price_input`, `price_output`, `price_cache_read`, `price_cache_write`
+  (strings, default empty) mapped to the `EVAL_PRICE_*` variables.
 - **Steps**: build the image, warn with `::warning::` when started outside
   16:00 to 00:00 UTC, run `eval_runner.py` with `EVAL_API_KEY` from the secret,
   always upload `results.csv` and `logs/` as artefacts, write the summary table
@@ -361,8 +395,15 @@ rows, the scrubbed logs and the resume behaviour.
 - **Lint**: required files present; prompt rules (LF, no BOM, first character
   not `@`); `repo/` free of `.git`, `.pi/`, context files and caches; no `CR`
   byte in any text file; `test_hidden.sh` has git mode `100755`; hidden tests
-  reference no private names (`._name` or an imported `_name`, dunders excepted).
+  reference no private names (`._name` or an imported `_name`, dunders excepted);
+  `tests/pytest.ini` exists with the content `[pytest]`; `test_hidden.sh`
+  contains the exact pytest invocation of 3.3.
 - **Fail-before**: the unmodified `repo/` must exit exactly 1.
+- **Planted files have no effect**: a second copy of the unmodified `repo/`
+  gets a planted `conftest.py` (hook wrapper that turns failures into passes),
+  `pytest.ini`, `pyproject.toml`, `setup.cfg`, `tox.ini` and a `sitecustomize.py`
+  that exits 0. It must exit exactly 1 with the same pytest summary line as the
+  plain fail-before run.
 - **Pass-after**: `solutions/<task_id>/repo/` must exit 0 and every
   `solutions/<task_id>/near-miss-*/` must exit 1. Skipped with a notice when
   `solutions/` is absent, which is always the case in CI.
@@ -394,13 +435,15 @@ rows, the scrubbed logs and the resume behaviour.
 | D1 | `error` detection is based on the JSON events, not on pi's exit code | pi exits 0 after its retries fail (host probe, 2026-12-20) |
 | D2 | `error` rows are retried, not completed | HTTP 429 outside the slot window is not a property of the setup |
 | D3 | A timed-out run is not graded | A fix that arrives after the limit is not a solve; grading costs time |
-| D4 | Three columns appended to the CSV | Cache rate and prompt overhead come free from the events; the eight specified columns keep their order |
+| D4 | Seven columns appended to the CSV | Cache rate, prompt overhead, cost, model and pi version come free from the run; the eight specified columns keep their order |
 | D5 | `--offline` for the agent run | No pi.dev dependency, no catalog drift, same startup cost for every setup |
 | D6 | Grading runs from a staging directory with `python3 -I -B` | Candidate files cannot alter pytest's configuration or the hidden tests |
 | D7 | Grading exit code 1 means fail, anything else means error | Separates "tests ran and failed" from a broken harness |
 | D8 | Agent container runs as the host user | Temp cleanup keeps working; files are not root-owned |
 | D9 | Setup hook runs without the API key | A setup's install script has no reason to see the credential |
-| D10 | Summary table keeps the seven specified columns in v1 | The spec binds them; extra metrics are a proposal for the owner |
+| D10 | Summary table keeps the seven specified columns | The spec binds them; extra metrics went to the owner for a decision |
+| D11 | `Cost per Solve` added as the last summary column, costs computed by the runner | Owner decision of 2026-12-20: his public Reddit reply promises cost per solve for v1 |
+| D12 | Grading calls pytest with `-c tests/pytest.ini --rootdir=.` | Manager review flag: pytest must never read a file the candidate controls |
 
 ## 5. Verified facts (pi 1.10.0, host probes of 2026-12-20)
 
@@ -424,40 +467,75 @@ stored credential was used.
 - Default thinking level is `medium` (`defaultThinkingLevel` setting).
 - npm packages configured in `settings.json` are installed at startup; in
   offline mode pi loads the cached copy only.
+- User-level npm packages install into `<agent-dir>/npm`. A package that is
+  installed there and matches its pinned version is loaded under `--offline`:
+  `dist/core/package-manager.js` only skips installs and update checks in
+  offline mode. A setup hook therefore runs `pi --agent-dir /pi-agent update`
+  (online, untimed) before the agent run.
+- pi never calls `os.userInfo()` and takes `HOME` from the environment, so a
+  uid without a passwd entry works with `--user`.
+- `--session <path|id>` opens an existing session; compaction is controlled by
+  `compaction.reserveTokens` (default 16384) and `compaction.modelOverrides`
+  keyed by `provider/modelId` (relevant for the v1.1 compaction task).
 
-## 6. Reddit thread 1ypjogc: adopted items and proposal table
+## 6. Reddit thread 1ypjogc: decisions and roadmap
 
 The owner's post asks for a harness challenge: same model, same budget, hidden
 tasks, stock pi as the baseline, ranked by pass rate and cost per solve. The
-comments add cache rates, prompt overhead, prompt junk and the risk of heavy
-skill stacks.
+comments add cache rates, prompt overhead, prompt junk, harder tasks and
+compaction. The owner decided on 2026-12-20 (through the manager):
 
-Adopted directly (small, non-breaking):
+- **v1 is frozen**: the spec plus the non-breaking items adopted below.
+- **One exception for v1**: cost per solve in its minimal form.
+- **v1.1 backlog**: token budget per run, static setup report, compaction and
+  recall task.
+- **Pool without a target version**: spread, cost features beyond the minimal
+  form, task pack format, task pack composition.
+- **v2**: two-tier model matrix.
 
-- **CSV columns** `cache_read_tokens`, `cache_write_tokens`,
-  `first_prompt_tokens` (D4).
+Adopted in v1 (small, non-breaking):
+
+- **CSV columns** after the eight specified ones: `cache_read_tokens`,
+  `cache_write_tokens`, `first_prompt_tokens`, `cost_input_usd`,
+  `cost_output_usd`, `model`, `pi_version`.
+- **Summary**: one added column, `Cost per Solve`.
 - **README**: a rule of thumb on noise with few passes, the cache hit rate
   formula, a note on other harnesses as baselines, a Community Results table
   with `Setup | Pass Rate | Cost per Solve | Setup`, a security note for
-  submissions (setups run with the key in their environment).
+  submissions, a "Further reading" section.
 
-Proposal for the owner (nothing below is built until the owner decides):
+| # | Idea | Concrete change | Effort | Target | Status |
+|---|---|---|---|---|---|
+| R1 | Token budget per run | `--max-tokens`, status `budget`, container killed when the streamed usage exceeds the cap; `--max-cost` once prices exist | S | v1.1 | backlog; the v1 runner already streams events |
+| R2 | Cost per solve | prices from `EVAL_PRICE_*`, cost columns, summary `Cost per Solve` | S | v1 | in v1 in the minimal form (3.5); `Avg Cost` and other extras stay in the pool |
+| R3 | Spread | summary columns for min and max time and pass spread | S | pool | the README rule of thumb ships in v1 |
+| R4 | Static setup report | `--report-setups`: system prompt size, tool count and skill count per setup, read from the first JSON events against a dummy endpoint, no model call. Before building it, evaluate reusing the HarnessTax local accountant | M | v1.1 | backlog |
+| R5 | Task pack format | a separate repository used through `--tasks-dir`, same task layout plus per-task metadata (title, difficulty, category, licence, upstream source) | M | pool | `--tasks-dir` exists in v1 |
+| R6 | Task-pack composition | harder SWE-bench-like tasks that need more turns and context, mixed with a curated non-SWE set | content L | pool | content work, no runner change |
+| R7 | Compaction and recall task | a task type whose many steps produce the facts live; compactions are forced with a per-task `agent-settings.json` (low `reserveTokens`); the facts are asked afterwards; the hidden test passes at k of N correct answers; appended column `compactions` | M | v1.1 | backlog. Owner constraint: the long history must be generated live by the agent, because recall extensions that index during live turns never see a seeded history. A seeded session (`--session`) is a development stepping stone only |
+| R8 | Two-tier model matrix | same setups and tasks on a small cheap model and on a frontier model; results and summary grouped by model; the resume key gains the model | M | v2 | backlog; the `model` and `pi_version` columns ship in v1 |
+| R9 | Submission format | a setup is a plain copy of `~/.pi/agent` without `auth.json`, sessions, `npm/` and `tmp/`, plus an optional `hooks/setup.sh` that installs pinned packages (`pi --agent-dir /pi-agent update`) | S | v1 docs | done in README |
 
-| # | Idea | Concrete change | Effort | Impact | Fits | Recommendation |
-|---|---|---|---|---|---|---|
-| R1 | Token budget per run | `--max-tokens`, status `budget`, container killed when the streamed usage exceeds the cap; `--max-cost` once prices exist | S | High for a challenge with "same budget" | v1.1 | v1 runner streams events already, so this is a small follow-up |
-| R2 | Cost per solve | optional `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` (USD per million tokens), per-run cost columns, summary `Avg Cost` and `Cost per Solve` | M | High for the challenge, low on a flat-rate slot | v1.1 | needs a decision because the summary columns are binding |
-| R3 | Spread | summary columns for min and max time and pass spread | S | Medium | v1.1 | README rule of thumb ships in v1 |
-| R4 | Static setup report | `--report-setups`: system prompt size, tool count and skill count per setup, read from the first JSON events against a dummy endpoint, no model call | M | Medium to high | v1.1 | in the spirit of pi-system-prompt-doctor |
-| R5 | Community task pack | a separate repository used through `--tasks-dir`, same task layout plus per-task metadata (title, difficulty, category, licence, upstream source) | M, content L | High for realism | v1.x | format extension needs a decision |
-| R6 | Task-pack composition | harder SWE-bench-like tasks that need more turns and context, mixed with a curated non-SWE set; `difficulty` and `source` in the metadata of R5 | content L | High for realism | v1.x | content work, no runner change |
-| R7 | Compaction and recall task | a third task type: a long synthetic history in the workspace (or a seed session opened with `--session`); an optional per-task `agent-settings.json` merged over the setup's `settings.json` with a low `reserveTokens` to force compactions; questions whose answers are facts scattered over the history, written to `answers.json`; hidden test passes at k of N correct answers; appended column `compactions` counting `compaction_start` events | M | High for the owner, whose setup exists to keep recall alive through compaction | v1.1 | v1 logs already contain the compaction events, so a first manual comparison needs no new code |
-| R8 | Submission format | verified: a setup is a plain copy of `~/.pi/agent` without `auth.json`, sessions, `npm/` and `tmp/`, plus an optional `hooks/setup.sh` that installs pinned packages | S | Medium | v1 docs | a submission README must list author, link, purpose, packages with exact versions, network needs and licence |
+Further reading (cited in the README):
+
+- **HarnessTax** (<https://arxiv.org/abs/2612.05657>, tool
+  <https://harnesstax.github.io/>): across 7 models and three harnesses on
+  SWE-bench Lite and Terminal-Bench 2.0, the harness choice barely moves success
+  rates but swings cost by up to about 5x, with Pi consistently cost-effective.
+- **Freehand** (<https://arxiv.org/abs/2612.02442>): frontier models do best
+  with minimal harnesses.
+- **Better Harnesses, Smaller Models** (<https://arxiv.org/abs/2607.08938>):
+  weaker models gain from an adapted harness.
+
+These results explain why cost per solve and prompt overhead are first-class
+metrics here.
 
 ## 7. Open items
 
-- Owner decisions on R1 to R7 (sent with the wave 1 report, repeated with wave 2).
-- The Reddit text arrived after this plan was written; R7 is the only change it
-  caused (README notes).
+- Prices for the real run: the owner may provide `EVAL_PRICE_INPUT` and
+  `EVAL_PRICE_OUTPUT`; otherwise the summary prints `n/a` for Cost per Solve.
 - Windows and macOS hosts are untested for Docker (no Docker on the dev
   machine); the pure-Python parts are tested on Windows in CI.
+- A CI check with the real pi that an npm package installed by a setup hook
+  still loads under `--offline` (source-verified in section 5, not yet
+  exercised in CI).
