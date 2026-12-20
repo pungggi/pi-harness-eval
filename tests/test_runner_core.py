@@ -960,6 +960,35 @@ class SetupReportUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             eval_runner.RequestCaptureServer(host="0.0.0.0", port=0)
 
+    def test_build_report_probe_command_network_mode(self) -> None:
+        linux_cmd = eval_runner.build_report_probe_command(
+            "pi-eval-report-test",
+            Path("ws"),
+            Path("setup"),
+            Path("agent"),
+            "pi-eval-runner",
+            "m",
+            resolve=False,
+            use_host_network=True,
+        )
+        self.assertIn("--network", linux_cmd)
+        self.assertIn("host", linux_cmd)
+        self.assertNotIn("--add-host", linux_cmd)
+
+        other_cmd = eval_runner.build_report_probe_command(
+            "pi-eval-report-test",
+            Path("ws"),
+            Path("setup"),
+            Path("agent"),
+            "pi-eval-runner",
+            "m",
+            resolve=False,
+            use_host_network=False,
+        )
+        self.assertIn("--add-host", other_cmd)
+        self.assertIn("host.docker.internal:host-gateway", other_cmd)
+        self.assertNotIn("--network", other_cmd)
+
     def test_default_timeout_is_600(self) -> None:
         parser = eval_runner.build_arg_parser()
         args = parser.parse_args([])

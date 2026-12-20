@@ -30,9 +30,13 @@ request body emitted by `pi` inside the runner image and records:
 
 For each setup, the runner executes `hooks/setup.sh` if present, prepares a
 writable agent directory with the `eval` provider pointed at a local capture
-server (`http://host.docker.internal:<port>/v1`), and launches a probe container
-with `--add-host host.docker.internal:host-gateway` and a fresh empty
-`/workspace`.
+server, and launches a probe container against a fresh empty `/workspace`. On
+Linux, the probe container runs with `--network host` and calls
+`http://127.0.0.1:<port>/v1` because Docker's bridge gateway
+(`host.docker.internal`) cannot reach a server bound strictly to loopback. On
+other platforms (Docker Desktop), the probe container runs with
+`--add-host host.docker.internal:host-gateway` and calls
+`http://host.docker.internal:<port>/v1`.
 
 The capture server is built with Python's standard library (`http.server` and
 `ThreadingHTTPServer`) and binds strictly to `127.0.0.1` on an ephemeral port.
@@ -59,8 +63,9 @@ seconds).
   and varies across tokenizers, code-heavy prompts, and non-ASCII text.
 - **Static snapshot**: The report covers the first turn only. Runtime growth
   from tool outputs, retries, and compaction is measured during real runs.
-- **Host gateway requirement**: The probe container reaches the host server via
-  `host.docker.internal` with `--add-host host.docker.internal:host-gateway`.
+- **Host loopback reachability**: On Linux, `--network host` lets the probe
+  container reach the `127.0.0.1`-only capture server. On Docker Desktop,
+  `host.docker.internal` forwards to host loopback.
 - **Single request**: If a setup fails before sending a chat completion request
   or exceeds the 60-second probe limit, the report exits with code `2`.
 

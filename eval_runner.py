@@ -2211,6 +2211,10 @@ def write_setup_report_json(
         raise
 
 
+def _report_probe_uses_host_network() -> bool:
+    return sys.platform.startswith("linux")
+
+
 def build_report_probe_command(
     container_name: str,
     workspace_dir: Path,
@@ -2220,16 +2224,26 @@ def build_report_probe_command(
     model_id: str,
     *,
     resolve: bool = True,
+    use_host_network: Optional[bool] = None,
 ) -> list[str]:
     """Build docker run argv for a static setup report probe container."""
+    host_net = (
+        _report_probe_uses_host_network()
+        if use_host_network is None
+        else use_host_network
+    )
+    net_args = (
+        ["--network", "host"]
+        if host_net
+        else ["--add-host", "host.docker.internal:host-gateway"]
+    )
     return [
         "docker",
         "run",
         "--rm",
         "--name",
         container_name,
-        "--add-host",
-        "host.docker.internal:host-gateway",
+        *net_args,
         *_host_user_args(),
         "-e",
         "HOME=/pi-agent",
@@ -2303,7 +2317,9 @@ def run_setup_report(
     server.start()
     entries: list[SetupReportEntry] = []
     try:
-        base_url = f"http://host.docker.internal:{server.port}/v1"
+        use_host_network = _report_probe_uses_host_network()
+        probe_host = "127.0.0.1" if use_host_network else "host.docker.internal"
+        base_url = f"http://{probe_host}:{server.port}/v1"
         for setup in setups:
             setup_dir = setups_dir / setup
             setup_models_path = setup_dir / "models.json"
@@ -2357,18 +2373,25 @@ def run_setup_report(
                 cname = make_container_name("report", setup, "probe", 1)
                 cmd = _resolve_docker_cmd(
                     build_report_probe_command(
-                        cname, workspace_dir, setup_dir, agent_dir, image, model_id
+                        cname,
+                        workspace_dir,
+                        setup_dir,
+                        agent_dir,
+                        image,
+                        model_id,
+                        use_host_network=use_host_network,
                     )
                 )
                 probe_env = os.environ.copy()
                 probe_env["EVAL_API_KEY"] = dummy_key
+                out_log = temp_root / "probe.stdout.log"
                 err_log = temp_root / "probe.stderr.log"
-                with err_log.open("wb") as err_handle:
+                with out_log.open("wb") as out_handle, err_log.open("wb") as err_handle:
                     proc = subprocess.Popen(
                         cmd,
                         env=probe_env,
                         stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
+                        stdout=out_handle,
                         stderr=err_handle,
                     )
                     tracker.set(cname, proc)
@@ -2395,10 +2418,11 @@ def run_setup_report(
                         tracker.set(None, None)
 
                 if not captured:
-                    detail = scrub_secret(
-                        err_log.read_text(encoding="utf-8", errors="replace").strip(),
-                        dummy_key,
-                    )
+                    err_detail = err_log.read_text(encoding="utf-8", errors="replace").strip()
+                    out_detail = out_log.read_text(encoding="utf-8", errors="replace").strip()
+                    if not err_detail and out_detail:
+                        err_detail = out_detail[-1000:]
+                    detail = scrub_secret(err_detail, dummy_key)
                     raise ConfigError(
                         f"Static setup report did not capture a request for {setup} "
                         f"within {timeout_sec}s. {detail}".strip()
