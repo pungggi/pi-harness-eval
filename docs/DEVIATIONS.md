@@ -202,3 +202,14 @@ Additions made by the implementation branches are merged here in wave 2.
   task contract.
 - **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
   3.7).
+
+## D21: Uncertainty in the summary table
+
+- **What**: the `Pass Rate` cell prints the 95% Wilson score interval inside
+  square brackets (for example `66.7 % [20.8, 93.9]`), and one per-task range
+  line is printed below the table. The specified column list is unchanged.
+- **Why**: a pass rate over few runs carries wide uncertainty; placing the
+  interval inside the `Pass Rate` cell surfaces that uncertainty without
+  breaking the table schema.
+- **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
+  3.8).

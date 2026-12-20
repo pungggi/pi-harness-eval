@@ -66,6 +66,7 @@ LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
 
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
 VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
+WILSON_Z_95 = 1.959964
 
 
 class ConfigError(Exception):
@@ -1025,8 +1026,56 @@ def classify_grade_outcome(timed_out: bool, returncode: int) -> str:
     return "error"
 
 
+def wilson_interval_95(passed: int, total: int) -> Optional[tuple[float, float]]:
+    """Return the 95 % Wilson score interval in percentage points, or None if total <= 0."""
+    if total <= 0:
+        return None
+    p = passed / total
+    z = WILSON_Z_95
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / total + z2 / (4.0 * total * total)) / denom
+    low = max(0.0, (center - half) * 100.0)
+    high = min(100.0, (center + half) * 100.0)
+    return (low, high)
+
+
+def _format_per_task_lines(rows: Sequence[ResultRow]) -> list[str]:
+    """Build per-task passed-run summary lines in task order."""
+    tasks = sorted({row.task for row in rows})
+    by_task: dict[str, dict[str, list[int]]] = {task: {} for task in tasks}
+    for row in rows:
+        if row.status in COMPLETED_STATUSES:
+            counts = by_task[row.task].setdefault(row.setup, [0, 0])
+            counts[1] += 1
+            if row.status == "passed":
+                counts[0] += 1
+
+    lines: list[str] = []
+    for task in tasks:
+        setup_counts = by_task[task]
+        if not setup_counts:
+            lines.append(f"- {task}: no completed runs")
+        elif len(setup_counts) == 1:
+            setup, (passed, total) = next(iter(setup_counts.items()))
+            lines.append(f"- {task}: passed {passed}/{total} ({setup})")
+        else:
+            ordered = sorted(
+                setup_counts.items(),
+                key=lambda item: (item[1][0], item[0]),
+            )
+            low_setup, (low_passed, low_total) = ordered[0]
+            high_setup, (high_passed, high_total) = ordered[-1]
+            lines.append(
+                f"- {task}: passed {low_passed}/{low_total} ({low_setup}) "
+                f"to {high_passed}/{high_total} ({high_setup})"
+            )
+    return lines
+
+
 def format_summary(rows: Sequence[ResultRow]) -> str:
-    """Format the Markdown summary table and excluded error note."""
+    """Format the Markdown summary table, per-task lines, and status notes."""
     stats_map: dict[str, dict[str, Any]] = {}
     completed_keys = {
         (row.setup, row.task, row.pass_num)
@@ -1109,7 +1158,9 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             assert item.pass_rate is not None
             assert item.avg_time is not None
             assert item.avg_tokens is not None
-            pass_rate_str = f"{item.pass_rate:.1f}%"
+            interval = wilson_interval_95(item.passed_runs, item.completed_runs)
+            assert interval is not None
+            pass_rate_str = f"{item.pass_rate:.1f} % [{interval[0]:.1f}, {interval[1]:.1f}]"
             avg_time_str = f"{item.avg_time:.1f}s"
             avg_tokens_str = f"{item.avg_tokens:.0f}"
             if item.setup == "stock-pi":
@@ -1129,6 +1180,11 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             f"| {item.setup} | {pass_rate_str} | {item.completed_runs} | "
             f"{avg_time_str} | {item.timeout_runs} | {avg_tokens_str} | {delta_str} | {cost_str} |"
         )
+
+    per_task_lines = _format_per_task_lines(rows)
+    if per_task_lines:
+        lines.append("")
+        lines.extend(per_task_lines)
 
     if error_rows or budget_count or invalid_count:
         lines.append("")

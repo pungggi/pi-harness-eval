@@ -298,10 +298,10 @@ class SummaryTableTests(unittest.TestCase):
             "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi | Cost per Solve |",
         )
         # fast-setup (100%, 6.0s), tie-a (100%, 8.0s), tie-b (100%, 8.0s), stock-pi (33.3%, 110.0s)
-        self.assertIn("| fast-setup | 100.0% | 2 | 6.0s | 0 | 125 | +66.7 pp | n/a |", lines[2])
-        self.assertIn("| tie-a | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[3])
-        self.assertIn("| tie-b | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[4])
-        self.assertIn("| stock-pi | 33.3% | 3 | 110.0s | 1 | 167 | baseline | n/a |", lines[5])
+        self.assertIn("| fast-setup | 100.0 % [34.2, 100.0] | 2 | 6.0s | 0 | 125 | +66.7 pp | n/a |", lines[2])
+        self.assertIn("| tie-a | 100.0 % [20.7, 100.0] | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[3])
+        self.assertIn("| tie-b | 100.0 % [20.7, 100.0] | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[4])
+        self.assertIn("| stock-pi | 33.3 % [6.1, 79.2] | 3 | 110.0s | 1 | 167 | baseline | n/a |", lines[5])
         self.assertIn("Excluded 1 error row(s): fast-setup/t1#pass3.", table)
 
     def test_summary_without_stock_pi_shows_na(self) -> None:
@@ -309,7 +309,7 @@ class SummaryTableTests(unittest.TestCase):
             eval_runner.ResultRow("custom", "t1", 1, True, 4.0, 50, 10, "passed"),
         ]
         table = eval_runner.format_summary(rows)
-        self.assertIn("| custom | 100.0% | 1 | 4.0s | 0 | 60 | n/a | n/a |", table)
+        self.assertIn("| custom | 100.0 % [20.7, 100.0] | 1 | 4.0s | 0 | 60 | n/a | n/a |", table)
 
     def test_summary_cost_per_solve_and_na_rules(self) -> None:
         rows = [
@@ -324,9 +324,9 @@ class SummaryTableTests(unittest.TestCase):
             eval_runner.ResultRow("zero-solves", "t1", 1, False, 5.0, 50, 10, "failed", 0, 0, 50, 0.01, 0.01),
         ]
         table = eval_runner.format_summary(rows)
-        self.assertIn("| mixed-missing | 50.0% | 2 | 5.0s | 0 | 60 | +16.7 pp | n/a |", table)
-        self.assertIn("| stock-pi | 33.3% | 3 | 106.7s | 1 | 133 | baseline | $0.0300 |", table)
-        self.assertIn("| zero-solves | 0.0% | 1 | 5.0s | 0 | 60 | -33.3 pp | n/a |", table)
+        self.assertIn("| mixed-missing | 50.0 % [9.5, 90.5] | 2 | 5.0s | 0 | 60 | +16.7 pp | n/a |", table)
+        self.assertIn("| stock-pi | 33.3 % [6.1, 79.2] | 3 | 106.7s | 1 | 133 | baseline | $0.0300 |", table)
+        self.assertIn("| zero-solves | 0.0 % [0.0, 79.3] | 1 | 5.0s | 0 | 60 | -33.3 pp | n/a |", table)
 
     def test_summary_omits_retried_error_rows_that_later_completed(self) -> None:
         rows = [
@@ -349,6 +349,52 @@ class SummaryTableTests(unittest.TestCase):
         table = eval_runner.format_summary(rows)
         self.assertIn("Note: Excluded 1 error row(s): custom/t2#pass2.", table)
         self.assertNotIn("stock-pi/t1#pass1", table)
+
+    def test_wilson_interval_known_values(self) -> None:
+        self.assertIsNone(eval_runner.wilson_interval_95(0, 0))
+        low, high = eval_runner.wilson_interval_95(0, 1)  # type: ignore[misc]
+        self.assertEqual(f"[{low:.1f}, {high:.1f}]", "[0.0, 79.3]")
+        low, high = eval_runner.wilson_interval_95(1, 1)  # type: ignore[misc]
+        self.assertEqual(f"[{low:.1f}, {high:.1f}]", "[20.7, 100.0]")
+        low, high = eval_runner.wilson_interval_95(15, 30)  # type: ignore[misc]
+        self.assertEqual(f"[{low:.1f}, {high:.1f}]", "[33.2, 66.8]")
+
+        error_only = [eval_runner.ResultRow("stock-pi", "t1", 1, False, 1.0, 0, 0, "error")]
+        table = eval_runner.format_summary(error_only)
+        self.assertIn("| stock-pi | n/a | 0 | n/a | 0 | n/a | n/a | n/a |", table)
+
+    def test_per_task_lines_zero_one_and_multiple_setups(self) -> None:
+        rows = [
+            # task_01_bugfix: heavy 1/5, stock-pi 3/5
+            eval_runner.ResultRow("heavy", "task_01_bugfix", 1, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("heavy", "task_01_bugfix", 2, False, 1.0, 10, 10, "failed"),
+            eval_runner.ResultRow("heavy", "task_01_bugfix", 3, False, 1.0, 10, 10, "timeout"),
+            eval_runner.ResultRow("heavy", "task_01_bugfix", 4, False, 1.0, 10, 10, "budget"),
+            eval_runner.ResultRow("heavy", "task_01_bugfix", 5, False, 1.0, 10, 10, "invalid"),
+            eval_runner.ResultRow("stock-pi", "task_01_bugfix", 1, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("stock-pi", "task_01_bugfix", 2, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("stock-pi", "task_01_bugfix", 3, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("stock-pi", "task_01_bugfix", 4, False, 1.0, 10, 10, "failed"),
+            eval_runner.ResultRow("stock-pi", "task_01_bugfix", 5, False, 1.0, 10, 10, "failed"),
+            # task_02_one_setup: stock-pi 2/5
+            eval_runner.ResultRow("stock-pi", "task_02_one_setup", 1, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("stock-pi", "task_02_one_setup", 2, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("stock-pi", "task_02_one_setup", 3, False, 1.0, 10, 10, "failed"),
+            eval_runner.ResultRow("stock-pi", "task_02_one_setup", 4, False, 1.0, 10, 10, "failed"),
+            eval_runner.ResultRow("stock-pi", "task_02_one_setup", 5, False, 1.0, 10, 10, "failed"),
+            # task_03_tie: alpha 1/2, beta 1/2 (ties ordered by setup name)
+            eval_runner.ResultRow("beta", "task_03_tie", 1, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("beta", "task_03_tie", 2, False, 1.0, 10, 10, "failed"),
+            eval_runner.ResultRow("alpha", "task_03_tie", 1, True, 1.0, 10, 10, "passed"),
+            eval_runner.ResultRow("alpha", "task_03_tie", 2, False, 1.0, 10, 10, "failed"),
+            # task_x: error only -> no completed runs
+            eval_runner.ResultRow("stock-pi", "task_x", 1, False, 1.0, 0, 0, "error"),
+        ]
+        table = eval_runner.format_summary(rows)
+        self.assertIn("- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi)", table)
+        self.assertIn("- task_02_one_setup: passed 2/5 (stock-pi)", table)
+        self.assertIn("- task_03_tie: passed 1/2 (alpha) to 1/2 (beta)", table)
+        self.assertIn("- task_x: no completed runs", table)
 
 
 class JsonlUsageAndStatusTests(unittest.TestCase):
@@ -491,7 +537,7 @@ class JsonlUsageAndStatusTests(unittest.TestCase):
         ]
         table = eval_runner.format_summary(rows)
         # budget counts as completed (Runs=2, Pass Rate=50.0%, Avg Time=7.0s, Avg Tokens=250, Cost=$0.0500)
-        self.assertIn("| stock-pi | 50.0% | 2 | 7.0s | 0 | 250 | baseline | $0.0500 |", table)
+        self.assertIn("| stock-pi | 50.0 % [9.5, 90.5] | 2 | 7.0s | 0 | 250 | baseline | $0.0500 |", table)
         self.assertIn("Note: Excluded 1 error row(s): stock-pi/t3#pass1.", table)
         self.assertIn("Note: Budget overruns: 1 run(s).", table)
 
@@ -616,7 +662,7 @@ class JsonlUsageAndStatusTests(unittest.TestCase):
             eval_runner.ResultRow("stock-pi", "t2", 1, False, 6.0, 80, 20, "invalid"),
         ]
         table = eval_runner.format_summary(summary_rows)
-        self.assertIn("| stock-pi | 50.0% | 2 | 8.0s | 0 | 125 | baseline | n/a |", table)
+        self.assertIn("| stock-pi | 50.0 % [9.5, 90.5] | 2 | 8.0s | 0 | 125 | baseline | n/a |", table)
         self.assertIn(
             "Note: Runs that did not meet the task's compaction requirement: 1.",
             table,

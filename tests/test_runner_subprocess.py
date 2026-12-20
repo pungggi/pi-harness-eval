@@ -247,6 +247,21 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("No results found", proc.stdout)
 
+    def test_summary_only_prints_wilson_interval_and_per_task_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            rows = [
+                eval_runner.ResultRow("stock-pi", "task_01_bugfix", 1, True, 5.0, 10, 5, "passed"),
+                eval_runner.ResultRow("stock-pi", "task_01_bugfix", 2, True, 6.0, 10, 5, "passed"),
+                eval_runner.ResultRow("stock-pi", "task_01_bugfix", 3, False, 7.0, 10, 5, "failed"),
+                eval_runner.ResultRow("heavy", "task_01_bugfix", 1, False, 8.0, 20, 5, "failed"),
+            ]
+            eval_runner.rewrite_clean_results(csv_path, rows)
+            proc = self._run_cli(["--summary-only", "--results", str(csv_path)], Path(tmp))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("| stock-pi | 66.7 % [20.8, 93.9] |", proc.stdout)
+            self.assertIn("- task_01_bugfix: passed 0/1 (heavy) to 2/3 (stock-pi)", proc.stdout)
+
     def test_missing_api_key_exits_two(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

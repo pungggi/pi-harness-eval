@@ -112,13 +112,15 @@ Costs are optional and configured via USD-per-1-million-token environment variab
 At the end of a run (and under `--summary-only`), the runner prints an 8-column Markdown table sorted by Pass Rate descending, then Avg Time ascending, then Setup name:
 
 - **`Setup`**: Setup directory name.
-- **`Pass Rate`**: `passed / completed runs` as a percentage to one decimal (`n/a` if zero completed runs).
+- **`Pass Rate`**: `passed / completed runs` as a percentage to one decimal followed by its 95% Wilson score interval in square brackets, for example `66.7 % [20.8, 93.9]` (`z = 1.959964`, `n/a` if zero completed runs). The column list stays unchanged because the interval is printed inside the cell.
 - **`Runs`**: Count of completed runs (`passed`, `failed`, `timeout`, `budget`, and `invalid`). Any `error` rows are excluded and listed in a note below the table, alongside notes for `budget` overruns and `invalid` runs when present.
 - **`Avg Time`**: Mean `duration_sec` over completed runs.
 - **`Timeouts`**: Count of `timeout` rows.
 - **`Avg Tokens`**: Mean `input_tokens + output_tokens` over completed runs.
 - **`Delta vs. stock-pi`**: Setup pass rate minus `stock-pi` pass rate in percentage points (`+16.7 pp`, `-16.7 pp`), `baseline` for `stock-pi`, or `n/a` when `stock-pi` has no completed runs.
 - **`Cost per Solve`**: Total spend across completed runs divided by `passed` runs formatted as `$0.0123`, or `n/a` when cost is unknown or nothing passed.
+
+Below the table, the runner prints one line per task in alphabetical order showing the lowest and highest passed counts across setups (`- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi)`), a single setup count when only one setup completed runs (`- task_01_bugfix: passed 2/5 (stock-pi)`), or `- task_x: no completed runs` when no completed run exists for that task.
 
 ## Statuses and resume rules
 
@@ -180,7 +182,7 @@ The runner starts a localhost-only capture server, runs each setup inside the im
 
 ## Reading the numbers
 
-- **Noise at small sample sizes**: Pass rate is noisy when `n` is small. With `n` completed runs, the standard error of a pass rate near 50% is about `50 / sqrt(n)` percentage points: about 20 pp at `n = 6` and about 9 pp at `n = 30`. A difference between two setups therefore needs roughly 58 pp at `n = 6` and roughly 25 pp at `n = 30` to be more than noise.
+- **Noise at small sample sizes**: Pass rate is noisy when `n` is small. With `n` completed runs, the standard error of a pass rate near 50% is about `50 / sqrt(n)` percentage points: about 20 pp at `n = 6` and about 9 pp at `n = 30`. At 5 passes per task across 3 tasks (`15` completed runs), the standard error is about 12.9 percentage points; per task (5 runs), it is about 22.4 percentage points. A difference between two setups therefore needs roughly 58 pp at `n = 6` and roughly 25 pp at `n = 30` to be more than noise.
 - **Primary signal (stable at small `n`)**: Cost per run (`cost_input_usd + cost_output_usd`), cache hit rate, and `first_prompt_tokens` vary little from run to run and measure what a setup adds to every request. A short global instruction set (system prompt, tools, skills) is the main cost driver of a setup.
 - **Secondary signal**: Pass rate, and by extension Cost per Solve (which divides by the number of solves and inherits pass-rate noise). Give the pass rate many runs or many tasks before calling a winner.
 
