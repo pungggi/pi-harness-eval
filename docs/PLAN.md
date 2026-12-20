@@ -119,8 +119,7 @@ docker run --rm --network none --user <uid>:<gid> -w /grade \
   `"${PYTHON:-python3}" -I -B -m pytest tests -p no:cacheprovider`. `-I` ignores
   `PYTHONPATH` and user site packages, `-B` writes no bytecode, the disabled
   cache plugin keeps the read-only mount clean. The script passes pytest's exit
-  code through unchanged.
-- **Why a staging directory**: the candidate's own configuration files are never
+  code through unchanged.- **Why a staging directory**: the candidate's own configuration files are never
   on pytest's lookup path, and the hidden tests stay outside the directory the
   agent could write to.
 
@@ -352,7 +351,30 @@ rows, the scrubbed logs and the resume behaviour.
   runs never overlap (the slot allows one request at a time), job
   `timeout-minutes`, no `set -x`, the key is never echoed.
 
-### 3.10 File ownership in wave 1
+### 3.10 Task check script
+
+`scripts/check_tasks.py` (standard library only) is used by CI and on the host.
+
+- **Flags**: `--tasks-dir` (`tasks`), `--solutions-dir` (`solutions`), `--mode`
+  (`auto`, `docker`, `local`, `pytest`), `--image` (`pi-eval-runner`), `--bash
+  <path>` (bash to use in local mode on Windows).
+- **Lint**: required files present; prompt rules (LF, no BOM, first character
+  not `@`); `repo/` free of `.git`, `.pi/`, context files and caches; no `CR`
+  byte in any text file; `test_hidden.sh` has git mode `100755`; hidden tests
+  reference no private names (`._name` or an imported `_name`, dunders excepted).
+- **Fail-before**: the unmodified `repo/` must exit exactly 1.
+- **Pass-after**: `solutions/<task_id>/repo/` must exit 0 and every
+  `solutions/<task_id>/near-miss-*/` must exit 1. Skipped with a notice when
+  `solutions/` is absent, which is always the case in CI.
+- **Determinism and duration**: two fail-before runs give the same exit code and
+  the same pytest summary line; every grading run stays under 60 seconds.
+- **Modes**: `docker` runs the grading container of 3.3; `local` runs
+  `test_hidden.sh` through bash (`--bash`, else `PATH`) with `PYTHON` set to the
+  running interpreter and falls back to `pytest` with a notice when no working
+  bash exists; `pytest` runs the interpreter command directly.
+- **Exit code**: 0 only when every applicable check passes.
+
+### 3.11 File ownership in wave 1
 
 - **`feat/runner`**: `Dockerfile`, `.dockerignore`, `docker/`, `eval_runner.py`,
   `tests/` (runner tests, fixtures, stub), `.github/workflows/`, `README.md`
