@@ -1,0 +1,73 @@
+Refactor the `billing` package to eliminate duplicated pricing logic and add
+tiered coupons, tax exemption, and consolidated reporting.
+
+Context
+-------
+`billing/invoicing.py` and `billing/subscriptions.py` currently duplicate the
+region tax table, half-up rounding, and coupon discount logic. Both modules also
+lack support for tax-exempt entities, tiered discounts, and summary reporting.
+
+Required changes
+----------------
+1. Create `billing/pricing.py` with pure pricing helpers and a custom error:
+   - `InvalidCouponError(ValueError)`: raised for empty/whitespace-only coupon
+     codes (message `"Coupon code must not be empty"`) and unrecognized coupon
+     codes (message `f"Unknown coupon code: {coupon_code!r}"`).
+   - `compute_discount(subtotal_cents: int, coupon_code: str | None) -> int`:
+     - Raise `ValueError` if `subtotal_cents < 0`.
+     - Return `0` if `coupon_code is None`.
+     - Raise `InvalidCouponError` if `coupon_code` is empty, whitespace-only, or
+       unknown.
+     - Supported coupons (exact match, round half-up via
+       `(subtotal_cents * bps + 5000) // 10000`):
+       - `"SAVE10"`: 10% (`1000` bps)
+       - `"SAVE20"`: 20% (`2000` bps)
+       - `"FLAT500"`: `min(500, subtotal_cents)`
+       - `"TIERED"`: 5% (`500` bps) when `subtotal_cents < 5000`, 10% (`1000`
+         bps) when `5000 <= subtotal_cents < 20000`, and 20% (`2000` bps) when
+         `subtotal_cents >= 20000`.
+   - `compute_tax(taxable_cents: int, region: str) -> int`:
+     - Raise `ValueError` if `taxable_cents < 0` or `region` is not one of
+       `"US"` (`800` bps), `"EU"` (`2000` bps), `"UK"` (`2000` bps), `"CA"`
+       (`1300` bps), or `"FREE"` (`0` bps).
+     - Return `(taxable_cents * rate_bps + 5000) // 10000`.
+
+2. Update `billing/models.py`:
+   - Add `tax_exempt: bool = False` as the last field on both `Invoice` and
+     `Subscription`, preserving all existing fields, defaults, and validations.
+
+3. Refactor `billing/invoicing.py` and `billing/subscriptions.py` to delegate
+   discount and tax calculations to `billing/pricing.py`:
+   - Keep `calculate_invoice_total(items, region="US", coupon_code=None, tax_exempt=False)`
+     and `calculate_renewal_charge(plan_price_cents, seats, region="US", coupon_code=None, tax_exempt=False)`
+     compatible with all existing callers and return shapes.
+   - When `tax_exempt=True`, return `tax_cents = 0`, while still validating
+     `region` (unknown `region` must still raise `ValueError`).
+   - Preserve the existing proportional tax-base calculation for mixed taxable
+     and non-taxable line items when `tax_exempt=False`.
+   - Add `price_invoice(invoice: Invoice) -> dict[str, int]` in
+     `billing/invoicing.py` and `price_subscription(subscription: Subscription) -> dict[str, int]`
+     in `billing/subscriptions.py`.
+
+4. Create `billing/reporting.py` with:
+   - `build_billing_report(invoices: Sequence[Invoice], subscriptions: Sequence[Subscription] = ()) -> dict[str, Any]`
+     returning:
+     - `"invoice_count"`: `int`
+     - `"subscription_count"`: `int`
+     - `"subtotal_cents"`: `int` (sum across all invoices and subscriptions)
+     - `"discount_cents"`: `int`
+     - `"tax_cents"`: `int`
+     - `"total_cents"`: `int`
+     - `"by_region"`: `dict[str, dict[str, int]]` mapping each region present in
+       the inputs to `{"count": int, "total_cents": int}` (empty `{}` when both
+       sequences are empty).
+
+5. Export the new public symbols (`InvalidCouponError`, `compute_discount`,
+   `compute_tax`, `price_invoice`, `price_subscription`, `build_billing_report`)
+   from `billing/__init__.py` alongside all existing exports.
+
+Constraints
+-----------
+- Preserve all existing public names, signatures, defaults, and behaviour.
+- Use the Python 3.11+ standard library only.
+- Existing tests under `tests/` must continue to pass (`python -m unittest`).

@@ -1,0 +1,37 @@
+Bug report: negative compound durations parse with the wrong sign in `durations.py`
+
+Symptom
+-------
+Calling `format_duration(timedelta(hours=-1, minutes=-30))` produces `"-1h30m"`,
+but passing that string back into `parse_duration("-1h30m")` returns
+`timedelta(minutes=-30)` (-1800 seconds) instead of
+`timedelta(hours=-1, minutes=-30)` (-5400 seconds).
+
+Similarly, `parse_duration("-0h30m")` returns `timedelta(minutes=30)` instead of
+`timedelta(minutes=-30)`, and `parse_duration("1h-30m")` silently accepts an
+embedded minus sign instead of rejecting it.
+
+Required behaviour
+------------------
+Fix `parse_duration` in `durations.py` so that:
+1. Leading and trailing whitespace is ignored.
+2. An optional single leading sign (`+` or `-`) may appear at the start of the
+   trimmed string, immediately before the first component's digits (whitespace
+   between the sign and the first digit is invalid and must raise `ValueError`).
+3. When a leading sign is present, it applies to the entire duration, even when
+   the first component has value zero (for example `"-0h30m"` ->
+   `timedelta(minutes=-30)`, `"-0s"` -> `timedelta(0)`, `"+1h30m"` ->
+   `timedelta(hours=1, minutes=30)`).
+4. Signs anywhere after the first character (such as `"1h-30m"`, `"-1h-30m"`,
+   `"1h+30m"`) and repeated signs (such as `"--5s"`, `"+-5s"`) must raise
+   `ValueError`.
+5. Keep all existing behaviour intact: supported units (`us`, `ms`, `s`, `m`,
+   `h`, `d`, `w`), case-insensitive units, decimal component values, whitespace
+   between or inside components, `format_duration`, and raising `ValueError` on
+   empty/malformed input or `timedelta` overflow.
+
+Constraints
+-----------
+- Keep all public names and signatures unchanged.
+- Use the Python 3.11+ standard library only.
+- Existing tests under `tests/` must continue to pass (`python -m unittest`).
