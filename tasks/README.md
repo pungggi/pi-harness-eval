@@ -60,7 +60,8 @@ example because it is not installed for that interpreter.
 
 A `__pycache__` directory left behind by a local test run makes the lint fail
 on purpose, because task repos are copied into the agent's workspace. Delete
-it, or run Python with `PYTHONDONTWRITEBYTECODE=1`.
+it, or run Python with `-B` (`PYTHONDONTWRITEBYTECODE=1` also works, except in
+isolated mode `-I`, which ignores environment variables).
 
 ## Add a task
 

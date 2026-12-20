@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -554,15 +556,70 @@ class PricingAndVersionTests(unittest.TestCase):
                     eval_runner.load_pricing_from_env({"EVAL_PRICE_INPUT": bad})
 
     def test_capture_pi_version_success_and_failure(self) -> None:
-        with mock.patch("eval_runner.subprocess.run") as mock_run:
-            mock_run.return_value = mock.MagicMock(returncode=0, stdout="1.10.0\n")
+        with mock.patch("eval_runner._run_docker_captured") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 0, "1.10.0\n", "")
             self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "1.10.0")
 
-            mock_run.return_value = mock.MagicMock(returncode=1, stdout="err")
+            mock_run.return_value = subprocess.CompletedProcess([], 1, "err", "")
             self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
 
             mock_run.side_effect = OSError("missing docker")
             self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
+
+            mock_run.side_effect = subprocess.TimeoutExpired(["docker"], 30)
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
+
+
+class _FakeDockerProcess:
+    """Stands in for the `docker run` client process started by the runner."""
+
+    def __init__(self, hang: bool) -> None:
+        self.hang = hang
+        self.returncode: int | None = None
+        self.stdout = io.StringIO("")
+        self.stderr = io.StringIO("")
+        self.kill_calls = 0
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        if self.hang:
+            raise subprocess.TimeoutExpired(["docker"], timeout or 0)
+        self.returncode = 0
+        return ("out", "err")
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        self.hang = False
+
+
+class RunDockerCapturedTests(unittest.TestCase):
+    def _patch_popen(self, proc: _FakeDockerProcess) -> list[str]:
+        killed: list[str] = []
+        patches = [
+            mock.patch("eval_runner.subprocess.Popen", return_value=proc),
+            mock.patch(
+                "eval_runner.docker_kill_container",
+                side_effect=lambda name: (killed.append(name), setattr(proc, "hang", False)),
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return killed
+
+    def test_success_returns_output_and_closes_pipes(self) -> None:
+        proc = _FakeDockerProcess(hang=False)
+        self._patch_popen(proc)
+        completed = eval_runner._run_docker_captured(["docker", "run"], "pi-eval-t", timeout=5)
+        self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (0, "out", "err"))
+        self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+
+    def test_timeout_kills_container_by_name_and_closes_pipes(self) -> None:
+        proc = _FakeDockerProcess(hang=True)
+        killed = self._patch_popen(proc)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            eval_runner._run_docker_captured(["docker", "run"], "pi-eval-t", timeout=1)
+        self.assertEqual(killed, ["pi-eval-t"])
+        self.assertTrue(proc.stdout.closed and proc.stderr.closed)
 
 
 if __name__ == "__main__":

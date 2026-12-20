@@ -1146,17 +1146,11 @@ def _run_docker_captured(
     timeout: int,
     tracker: Optional[ActiveContainerTracker] = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a short docker container while registering it with *tracker* if given."""
-    if tracker is None:
-        return subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+    """Run a short docker container and capture its output.
 
+    The container is killed by name when *timeout* expires. While it runs it is
+    registered with *tracker*, so an interrupt can clean it up.
+    """
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -1164,34 +1158,45 @@ def _run_docker_captured(
         stderr=subprocess.PIPE,
         text=True,
     )
-    tracker.set(container_name, proc)
+    if tracker is not None:
+        tracker.set(container_name, proc)
     deadline = time.monotonic() + timeout
     try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            try:
-                stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                if time.monotonic() >= deadline:
-                    raise
-    except subprocess.TimeoutExpired:
-        docker_kill_container(container_name)
         try:
-            proc.communicate(timeout=5)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate(timeout=5)
-        tracker.set(None, None)
-        raise
-    except BaseException:
-        tracker.cleanup()
-        tracker.set(None, None)
-        raise
-    else:
-        tracker.set(None, None)
+            docker_kill_container(container_name)
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        except BaseException:
+            if tracker is not None:
+                tracker.cleanup()
+            else:
+                docker_kill_container(container_name)
+                proc.kill()
+            raise
+    finally:
+        if tracker is not None:
+            tracker.set(None, None)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
@@ -1209,7 +1214,7 @@ def capture_pi_version(
             tracker=tracker,
         )
     except subprocess.TimeoutExpired:
-        docker_kill_container(cname)
+        # _run_docker_captured already killed the container.
         return ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1314,7 +1319,7 @@ def run_preflight(
         try:
             proc = _run_docker_captured(cmd, cname, timeout=60, tracker=tracker)
         except subprocess.TimeoutExpired as exc:
-            docker_kill_container(cname)
+            # _run_docker_captured already killed the container.
             raise ConfigError("Preflight model check timed out") from exc
 
         if proc.returncode != 0 or not parse_list_models_output(proc.stdout, model_id):
