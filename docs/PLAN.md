@@ -368,7 +368,8 @@ the resume behaviour.
 `e2e.yml` with `workflow_dispatch`:
 
 - **Inputs**: `setups` (default `stock-pi`), `tasks` (default `all`), `passes`
-  (default `1`), `timeout` (default `300`), and the optional price inputs
+  (default `1`), `timeout` (default `300`; `600` since 0.2.0, see the
+  deviations, D19), and the optional price inputs
   `price_input`, `price_output`, `price_cache_read`, `price_cache_write`
   (strings, default empty) mapped to the `EVAL_PRICE_*` variables.
 - **Steps**: build the image, warn with `::warning::` when started outside

@@ -180,7 +180,10 @@ On Linux, the probe container runs with `--network host` so it can reach the loo
 | Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |
 | --- | --- | --- | --- | --- | --- | --- |
 | stock-pi | 2335 | 583 | 4 | 2956 | 0 (agent_dir) | none |
-| report-setup | 5400 | 1350 | 4 | 2956 | 1 (prompt) | none |
+
+The numbers are the `stock-pi` row as CI prints it. A fixture setup with one
+appended instruction and one skill reports a larger system prompt and
+`1 (prompt)` skills; CI asserts both rows with the real image.
 
 ## Reading the numbers
 

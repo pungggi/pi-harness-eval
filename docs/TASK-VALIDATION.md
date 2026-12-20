@@ -21,7 +21,7 @@ Docker is unavailable on this host, so `--mode docker` runs later in CI.
 
 ## `check_tasks.py` in `local` mode (Git Bash)
 
-Re-validation after the first review, with an isolated interpreter
+Re-validation with an isolated interpreter
 (`<venv>\Scripts\python.exe`, `-I -B` active):
 
 ```bash
