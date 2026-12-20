@@ -163,6 +163,26 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
 - `scripts/check_tasks.py` lints the file: a JSON object with known keys only
   and an integer `min_compactions` of at least 0.
 
+### 3.8 Uncertainty in the summary
+
+- **Pass Rate cell**: the percentage followed by the 95 % Wilson interval in
+  square brackets, for example `66.7 % [20.8, 93.9]`. Both bounds are printed in
+  percentage points with one decimal. With no completed run the cell is `n/a`.
+- **Wilson interval**: for `k` passed of `n` completed runs, `p = k / n` and
+  `z = 1.959964`:
+  `center = (p + z^2 / (2n)) / (1 + z^2 / n)` and
+  `half = z * sqrt(p * (1 - p) / n + z^2 / (4n^2)) / (1 + z^2 / n)`.
+  Completed runs are `passed`, `failed`, `timeout`, `budget` and `invalid`.
+- **Per-task line below the table**: one line per task that has completed runs,
+  in task order, with the lowest and the highest number of passed runs per
+  setup. One setup: `- task_01_bugfix: passed 2/5 (stock-pi)`. Several setups:
+  `- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi)`. A task without
+  completed runs is listed as `- task_x: no completed runs`.
+- **Why inside the cell**: the column list of the summary table stays as it is.
+- **Tests**: known values for n = 0, n = 1 and n = 30. n = 1 with k = 0 gives
+  `[0.0, 79.3]`, n = 1 with k = 1 gives `[20.7, 100.0]`, n = 30 with k = 15
+  gives `[33.2, 66.8]`.
+
 ## 4. Decisions taken
 
 | # | Decision | Why |
@@ -175,6 +195,7 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
 | V6 | `v1.1` is reviewed before it reaches `main` | The repository is public: only reviewed work lands on `main` |
 | V7 | `compactions` counts completed compactions | A started compaction can still be cancelled by a hook |
 | V8 | Status `invalid` when a task's compaction requirement is not met | A pass without compaction did not test recall and must not count |
+| V9 | The summary prints a 95 % Wilson interval and a per-task line | A pass rate over few runs is noise; the table must show it |
 
 ## 5. Definition of Done for 0.2.0
 
@@ -184,6 +205,8 @@ The binding design is `docs/DESIGN-compaction-task.md`. Fixed here:
 2a. Compaction requirement: unit tests prove that a run below `min_compactions`
    gets `status=invalid`, is not graded and is skipped on resume, and that a
    cancelled compaction does not count.
+2b. Uncertainty: unit tests prove the Wilson interval at n = 0, n = 1 and
+   n = 30 and the per-task line for zero, one and several setups.
 3. Report: the Docker test with the real image proves the table for `stock-pi`
    and a fixture setup without any API key.
 4. Compaction task: fail-before, reference pass and near miss proven on the host

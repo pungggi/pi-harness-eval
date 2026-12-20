@@ -502,7 +502,7 @@ Adopted in v1 (small, non-breaking):
 | R7 | Compaction and recall task | a task type whose many steps produce the facts live; compactions are forced with a per-task `agent-settings.json` (low `reserveTokens`); the facts are asked afterwards; the hidden test passes at k of N correct answers; appended column `compactions` | M | v1.1 | backlog. Owner constraint: the long history must be generated live by the agent, because recall extensions that index during live turns never see a seeded history. A seeded session (`--session`) is a development stepping stone only |
 | R8 | Two-tier model matrix | same setups and tasks on a small cheap model and on a frontier model; results and summary grouped by model; the resume key gains the model | M | v2 | backlog; the `model` and `pi_version` columns ship in v1 |
 | R9 | Submission format | a setup is a plain copy of `~/.pi/agent` without `auth.json`, sessions, `npm/` and `tmp/`, plus an optional `hooks/setup.sh` that installs pinned packages (`pi --agent-dir /pi-agent update`) | S | v1 docs | done in README |
-| R10 | Confidence intervals | a 95 % Wilson interval or a plus-minus next to Pass Rate in the summary table, and min and max per task | S | pool | pending a maintainer decision; until then the README section "Reading the numbers" gives the rule of thumb |
+| R10 | Confidence intervals | a 95 % Wilson interval next to Pass Rate in the summary table, and a per-task line with the lowest and highest number of passed runs | S | v1.1 | maintainer decision of 2026-12-20; contract in `docs/PLAN-v1.1.md` section 3.8 |
 
 Further reading (cited in the README):
 
