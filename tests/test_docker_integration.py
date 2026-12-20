@@ -90,6 +90,8 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     str(FIXTURES_DIR / "stub_tasks"),
                     "--results",
                     str(results_csv),
+                    "--setups",
+                    "stock-pi,setup-assert,setup-cheat,setup-noop,setup-hang,setup-error,setup-crash",
                     "--passes",
                     "1",
                     "--timeout",
@@ -214,6 +216,91 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 rows_after = list(csv.DictReader(fh))
             error_rows = [r for r in rows_after if r["setup"] == "setup-error"]
             self.assertEqual(len(error_rows), 2)
+
+    def test_budget_cap_kills_and_resumes(self) -> None:
+        dummy_key = "dummy-budget-key-abc"
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            results_csv = workdir / "results.csv"
+            env = os.environ.copy()
+            env["EVAL_API_KEY"] = dummy_key
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "eval_runner.py"),
+                    "--image",
+                    STUB_IMAGE,
+                    "--setups-dir",
+                    str(FIXTURES_DIR / "setups"),
+                    "--tasks-dir",
+                    str(FIXTURES_DIR / "stub_tasks"),
+                    "--results",
+                    str(results_csv),
+                    "--setups",
+                    "setup-budget",
+                    "--passes",
+                    "1",
+                    "--timeout",
+                    "20",
+                    "--max-tokens",
+                    "200",
+                ],
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Budget overruns: 1 run(s).", proc.stdout)
+
+            with results_csv.open("r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["status"], "budget", self._logs_dump(workdir))
+            self.assertEqual(row["passed"], "false")
+            self.assertEqual(row["input_tokens"], "400")
+            self.assertEqual(row["output_tokens"], "100")
+            self.assertEqual(row["cache_read_tokens"], "200")
+            self.assertEqual(row["cache_write_tokens"], "50")
+            self.assertLess(float(row["duration_sec"]), 19.0)
+            grade_log = workdir / "logs" / "setup-budget" / "sample_bugfix_pass1.grade.log"
+            self.assertFalse(grade_log.exists())
+
+            # Second invocation skips budget row because it is completed.
+            proc_resume = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "eval_runner.py"),
+                    "--image",
+                    STUB_IMAGE,
+                    "--setups-dir",
+                    str(FIXTURES_DIR / "setups"),
+                    "--tasks-dir",
+                    str(FIXTURES_DIR / "stub_tasks"),
+                    "--results",
+                    str(results_csv),
+                    "--setups",
+                    "setup-budget",
+                    "--passes",
+                    "1",
+                    "--timeout",
+                    "20",
+                    "--max-tokens",
+                    "200",
+                ],
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc_resume.returncode, 0, proc_resume.stdout + proc_resume.stderr)
+            self.assertIn("already completed", proc_resume.stdout)
 
 
 if __name__ == "__main__":

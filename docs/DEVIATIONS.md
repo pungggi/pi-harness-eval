@@ -158,3 +158,58 @@ Additions made by the implementation branches are merged here in wave 2.
   so the run counts as `failed`.
 - **Evidence**: probe with pytest 9.2, 2026-12-20: collection error exits 2
   without the option and 1 with it.
+
+## D17: Appended CSV column `compactions`
+
+- **What**: `compactions` is appended as the 16th CSV column after `pi_version`,
+  counting completed compactions (`compaction_end` events with `aborted: false`
+  and a `result` object). The reader continues to accept 8-, 11-, 13-, and
+  15-column files.
+- **Why**: `compaction_start` fires before hooks run and a hook can still cancel
+  compaction; counting completed compactions keeps context-pressure comparisons
+  accurate without altering existing column order.
+- **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
+  3.4).
+
+## D18: Token budget and static setup report flags
+
+- **What**: `--max-tokens` (default `0`, status `budget`), `--report-setups`,
+  and `--report-json`.
+- **Why**: `--max-tokens` stops runaway context consumption early; the static
+  setup report measures prompt, tool, and skill overhead before running a
+  benchmark or spending API credits.
+- **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` sections
+  3.1 and 3.2).
+
+## D19: Default `--timeout` raised to 600 seconds
+
+- **What**: the runner's default `--timeout` and the `e2e.yml` workflow input
+  default are changed from 300 seconds to 600 seconds. `docs/SPEC-v1.md` keeps
+  its original 300-second text unchanged.
+- **Why**: longer setups and the compaction task need the larger wall-clock
+  budget.
+- **Evidence**: maintainer decision of 2026-12-20.
+
+## D20: Compaction requirement and status `invalid`
+
+- **What**: optional `tasks/<task>/requirements.json` with integer
+  `min_compactions >= 0`. When a run finishes normally with fewer completed
+  compactions than required, the runner records status `invalid` (`passed`
+  `false`, not graded, completed for resume, counted like `failed` in the
+  summary with a dedicated note).
+- **Why**: a run that never completed a required compaction did not test recall
+  after compaction, and retrying it would only spend tokens without testing the
+  task contract.
+- **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
+  3.7).
+
+## D21: Uncertainty in the summary table
+
+- **What**: the `Pass Rate` cell prints the 95% Wilson score interval inside
+  square brackets (for example `66.7 % [20.8, 93.9]`), and one per-task range
+  line is printed below the table. The specified column list is unchanged.
+- **Why**: a pass rate over few runs carries wide uncertainty; placing the
+  interval inside the `Pass Rate` cell surfaces that uncertainty without
+  breaking the table schema.
+- **Evidence**: maintainer decision of 2026-12-20 (`docs/PLAN-v1.1.md` section
+  3.8).

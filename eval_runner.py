@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import dataclass
+import http.server
 import json
 import math
 import os
@@ -24,13 +25,19 @@ import uuid
 DEFAULT_BASE_URL = "https://api.cheapestinference.com/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 DEFAULT_PASSES = 3
-DEFAULT_TIMEOUT = 300
+DEFAULT_TIMEOUT = 600
 DEFAULT_GRADE_TIMEOUT = 120
+DEFAULT_REPORT_TIMEOUT = 60
+DEFAULT_MAX_TOKENS = 0
 DEFAULT_SETUPS_DIR = Path("setups")
 DEFAULT_TASKS_DIR = Path("tasks")
 DEFAULT_RESULTS_PATH = Path("results.csv")
 DEFAULT_IMAGE = "pi-eval-runner"
 DEFAULT_LOGS_DIR = Path("logs")
+TASK_AGENT_SETTINGS_FILENAME = "agent-settings.json"
+TASK_REQUIREMENTS_FILENAME = "requirements.json"
+KNOWN_TASK_REQUIREMENT_KEYS = frozenset({"min_compactions"})
+EVAL_MODEL_PLACEHOLDER = "eval/{{EVAL_MODEL}}"
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -50,13 +57,16 @@ CSV_COLUMNS = [
     "cost_output_usd",
     "model",
     "pi_version",
+    "compactions",
 ]
+CSV_COLUMNS_15 = CSV_COLUMNS[:15]
 CSV_COLUMNS_13 = CSV_COLUMNS[:13]
 CSV_COLUMNS_11 = CSV_COLUMNS[:11]
 LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
 
-COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout"})
-VALID_STATUSES = frozenset({"passed", "failed", "timeout", "error"})
+COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
+VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
+WILSON_Z_95 = 1.959964
 
 
 class ConfigError(Exception):
@@ -101,6 +111,7 @@ class ResultRow:
     cost_output_usd: Optional[float] = None
     model: str = ""
     pi_version: str = ""
+    compactions: int = 0
 
 
 @dataclass(frozen=True)
@@ -116,6 +127,7 @@ class UsageSummary:
     saw_agent_settled: bool
     agent_settled_aborted: bool
     auto_retry_failed: bool
+    compactions: int = 0
 
 
 @dataclass(frozen=True)
@@ -360,7 +372,128 @@ def validate_task(task_dir: Path) -> str:
     if b"\r" in script_bytes:
         raise ConfigError(f"CRLF line endings are not allowed in {hidden_script}")
 
+    load_task_agent_settings(task_dir)
+    load_task_requirements(task_dir)
+
     return prompt_text
+
+
+def _load_plain_json_object(path: Path, label: str) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Invalid {label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"Invalid {label}: top-level JSON value must be an object")
+    return data
+
+
+def _validate_placeholder_usage(value: Any, label: str) -> None:
+    if isinstance(value, str):
+        if EVAL_MODEL_PLACEHOLDER in value:
+            raise ConfigError(
+                f"Invalid {label}: placeholder {EVAL_MODEL_PLACEHOLDER!r} is allowed only as an object key"
+            )
+    elif isinstance(value, list):
+        for item in value:
+            _validate_placeholder_usage(item, label)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _validate_placeholder_usage(item, label)
+
+
+def _replace_model_key_placeholder(value: Any, model_id: str) -> Any:
+    if isinstance(value, dict):
+        target_key = f"eval/{model_id}"
+        return {
+            (target_key if key == EVAL_MODEL_PLACEHOLDER else key): _replace_model_key_placeholder(
+                item, model_id
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_replace_model_key_placeholder(item, model_id) for item in value]
+    return value
+
+
+def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge override over base without mutating inputs; lists are replaced."""
+    merged: dict[str, Any] = dict(base)
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = deep_merge_dicts(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_task_agent_settings(
+    task_dir: Path, model_id: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """Load optional tasks/<task>/agent-settings.json and optionally resolve model key."""
+    settings_path = task_dir / TASK_AGENT_SETTINGS_FILENAME
+    if not settings_path.exists():
+        return None
+    label = f"task {TASK_AGENT_SETTINGS_FILENAME} ({settings_path})"
+    data = _load_plain_json_object(settings_path, label)
+    _validate_placeholder_usage(data, label)
+    if model_id is not None:
+        return _replace_model_key_placeholder(data, model_id)
+    return data
+
+
+def load_task_requirements(task_dir: Path) -> int:
+    """Load optional tasks/<task>/requirements.json and return min_compactions."""
+    req_path = task_dir / TASK_REQUIREMENTS_FILENAME
+    if not req_path.exists():
+        return 0
+    label = f"task {TASK_REQUIREMENTS_FILENAME} ({req_path})"
+    data = _load_plain_json_object(req_path, label)
+    unknown = sorted(set(data.keys()) - KNOWN_TASK_REQUIREMENT_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"Invalid {label}: unknown key(s): {', '.join(unknown)}"
+        )
+    if "min_compactions" not in data:
+        return 0
+    min_compactions = data["min_compactions"]
+    if isinstance(min_compactions, bool) or not isinstance(min_compactions, int):
+        raise ConfigError(
+            f"Invalid {label}: 'min_compactions' must be a non-negative integer"
+        )
+    if min_compactions < 0:
+        raise ConfigError(
+            f"Invalid {label}: 'min_compactions' must be a non-negative integer"
+        )
+    return min_compactions
+
+
+def merge_task_settings_into_agent_dir(
+    setup_dir: Path,
+    agent_dir: Path,
+    task_settings: Optional[dict[str, Any]],
+) -> None:
+    """Write merged settings.json into agent_dir when task_settings is provided."""
+    if task_settings is None:
+        return
+    agent_settings_path = agent_dir / "settings.json"
+    setup_settings_path = setup_dir / "settings.json"
+    if agent_settings_path.is_file():
+        base_settings = _load_plain_json_object(
+            agent_settings_path, f"agent settings.json ({agent_settings_path})"
+        )
+    elif setup_settings_path.is_file():
+        base_settings = _load_plain_json_object(
+            setup_settings_path, f"setup settings.json ({setup_settings_path})"
+        )
+    else:
+        base_settings = {}
+    merged = deep_merge_dicts(base_settings, task_settings)
+    agent_settings_path.write_text(
+        json.dumps(merged, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
@@ -507,7 +640,7 @@ def build_plan(setups: list[str], tasks: list[str], passes: int) -> list[RunSpec
 
 
 def _parse_csv_row(fields: list[str]) -> ResultRow:
-    if len(fields) not in (8, 11, 13, 15):
+    if len(fields) not in (8, 11, 13, 15, 16):
         raise ValueError(f"Unexpected column count {len(fields)}")
 
     setup = fields[0]
@@ -561,8 +694,9 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
             ):
                 raise ValueError("cost_input_usd and cost_output_usd must be non-negative finite numbers")
 
-    model = fields[13] if len(fields) == 15 else ""
-    pi_version = fields[14] if len(fields) == 15 else ""
+    model = fields[13] if len(fields) >= 15 else ""
+    pi_version = fields[14] if len(fields) >= 15 else ""
+    compactions = int(fields[15]) if len(fields) == 16 else 0
 
     return ResultRow(
         setup=setup,
@@ -580,6 +714,7 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         cost_output_usd=cost_output_usd,
         model=model,
         pi_version=pi_version,
+        compactions=compactions,
     )
 
 
@@ -606,7 +741,13 @@ def _read_results_with_status(
 
     start_idx = 0
     first_row = parsed_csv[0]
-    if first_row in (CSV_COLUMNS, CSV_COLUMNS_13, CSV_COLUMNS_11, LEGACY_CSV_COLUMNS):
+    if first_row in (
+        CSV_COLUMNS,
+        CSV_COLUMNS_15,
+        CSV_COLUMNS_13,
+        CSV_COLUMNS_11,
+        LEGACY_CSV_COLUMNS,
+    ):
         start_idx = 1
     elif first_row and first_row[0] == "setup" and first_row[1:3] == ["task", "pass_num"]:
         raise ConfigError(f"Unsupported CSV header in {results_path}: {first_row}")
@@ -658,6 +799,7 @@ def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
         cost_out,
         scrub_secret(row.model, secret),
         scrub_secret(row.pi_version, secret),
+        str(row.compactions),
     ]
 
 
@@ -712,38 +854,52 @@ def append_result_row(
         os.fsync(handle.fileno())
 
 
-def parse_jsonl_events(lines: Iterable[str]) -> UsageSummary:
-    """Parse pi JSONL event lines into final per-message usage and error signals."""
-    in_assistant = False
-    current_usage: Optional[dict[str, Any]] = None
-    current_stop_reason: Optional[str] = None
-    assistant_usages: list[dict[str, Any]] = []
-    final_stop_reason: Optional[str] = None
-    saw_agent_settled = False
-    agent_settled_aborted = False
-    auto_retry_failed = False
+class EventStreamAccumulator:
+    """Incrementally parses pi JSONL events for usage, budget, and lifecycle state."""
 
-    def finalize_current() -> None:
-        nonlocal in_assistant, current_usage, current_stop_reason, final_stop_reason
-        if in_assistant:
-            if isinstance(current_usage, dict):
-                assistant_usages.append(current_usage)
-            if current_stop_reason is not None:
-                final_stop_reason = current_stop_reason
-            in_assistant = False
-            current_usage = None
-            current_stop_reason = None
+    def __init__(self) -> None:
+        self._in_assistant = False
+        self._current_usage: Optional[dict[str, Any]] = None
+        self._current_stop_reason: Optional[str] = None
+        self._assistant_usages: list[dict[str, Any]] = []
+        self._committed_total_tokens = 0
+        self._final_stop_reason: Optional[str] = None
+        self._saw_agent_settled = False
+        self._agent_settled_aborted = False
+        self._auto_retry_failed = False
+        self._compactions = 0
 
-    for raw_line in lines:
+    def _finalize_current(self) -> None:
+        if self._in_assistant:
+            if isinstance(self._current_usage, dict):
+                self._assistant_usages.append(self._current_usage)
+                self._committed_total_tokens += _int_field(
+                    self._current_usage, "totalTokens"
+                )
+            if self._current_stop_reason is not None:
+                self._final_stop_reason = self._current_stop_reason
+            self._in_assistant = False
+            self._current_usage = None
+            self._current_stop_reason = None
+
+    def running_total_tokens(self) -> int:
+        """Return totalTokens across committed messages plus newest partial usage."""
+        current = 0
+        if self._in_assistant and isinstance(self._current_usage, dict):
+            current = _int_field(self._current_usage, "totalTokens")
+        return self._committed_total_tokens + current
+
+    def feed_line(self, raw_line: str) -> None:
+        """Consume one JSONL line, ignoring blanks and malformed JSON."""
         stripped = raw_line.strip()
         if not stripped:
-            continue
+            return
         try:
             event = json.loads(stripped)
         except ValueError:
-            continue
+            return
         if not isinstance(event, dict):
-            continue
+            return
 
         etype = event.get("type")
         if etype == "message_start":
@@ -751,76 +907,99 @@ def parse_jsonl_events(lines: Iterable[str]) -> UsageSummary:
             if isinstance(msg, dict):
                 role = msg.get("role")
                 if role == "assistant":
-                    finalize_current()
-                    in_assistant = True
+                    self._finalize_current()
+                    self._in_assistant = True
                     usage = msg.get("usage")
-                    current_usage = usage if isinstance(usage, dict) else None
+                    self._current_usage = usage if isinstance(usage, dict) else None
                     stop_reason = msg.get("stopReason")
-                    current_stop_reason = (
+                    self._current_stop_reason = (
                         stop_reason if isinstance(stop_reason, str) else None
                     )
-                elif in_assistant:
-                    finalize_current()
+                elif self._in_assistant:
+                    self._finalize_current()
         elif etype == "message_update":
             usage = event.get("usage")
             if isinstance(usage, dict):
-                in_assistant = True
-                current_usage = usage
+                self._in_assistant = True
+                self._current_usage = usage
         elif etype == "message_end":
             msg = event.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 usage = msg.get("usage")
                 if isinstance(usage, dict):
-                    current_usage = usage
+                    self._current_usage = usage
                 stop_reason = msg.get("stopReason")
                 if isinstance(stop_reason, str):
-                    current_stop_reason = stop_reason
-                in_assistant = True
-                finalize_current()
-            elif in_assistant:
-                finalize_current()
+                    self._current_stop_reason = stop_reason
+                self._in_assistant = True
+                self._finalize_current()
+            elif self._in_assistant:
+                self._finalize_current()
+        elif etype == "compaction_end":
+            if event.get("aborted") is False and isinstance(event.get("result"), dict):
+                self._compactions += 1
         elif etype == "auto_retry_end":
             if event.get("success") is False:
-                auto_retry_failed = True
+                self._auto_retry_failed = True
         elif etype == "agent_settled":
-            saw_agent_settled = True
+            self._saw_agent_settled = True
             if event.get("aborted") is True:
-                agent_settled_aborted = True
+                self._agent_settled_aborted = True
 
-    finalize_current()
+    def finalize(self) -> UsageSummary:
+        """Finalize any open assistant message and return the aggregated summary."""
+        self._finalize_current()
+        input_tokens = sum(_int_field(u, "input") for u in self._assistant_usages)
+        output_tokens = sum(_int_field(u, "output") for u in self._assistant_usages)
+        cache_read_tokens = sum(
+            _int_field(u, "cacheRead") for u in self._assistant_usages
+        )
+        cache_write_tokens = sum(
+            _int_field(u, "cacheWrite") for u in self._assistant_usages
+        )
 
-    input_tokens = sum(_int_field(u, "input") for u in assistant_usages)
-    output_tokens = sum(_int_field(u, "output") for u in assistant_usages)
-    cache_read_tokens = sum(_int_field(u, "cacheRead") for u in assistant_usages)
-    cache_write_tokens = sum(_int_field(u, "cacheWrite") for u in assistant_usages)
+        first_prompt_tokens = 0
+        for usage in self._assistant_usages:
+            if _int_field(usage, "totalTokens") > 0:
+                first_prompt_tokens = (
+                    _int_field(usage, "input")
+                    + _int_field(usage, "cacheRead")
+                    + _int_field(usage, "cacheWrite")
+                )
+                break
 
-    first_prompt_tokens = 0
-    for usage in assistant_usages:
-        if _int_field(usage, "totalTokens") > 0:
-            first_prompt_tokens = (
-                _int_field(usage, "input")
-                + _int_field(usage, "cacheRead")
-                + _int_field(usage, "cacheWrite")
-            )
-            break
+        return UsageSummary(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            first_prompt_tokens=first_prompt_tokens,
+            final_stop_reason=self._final_stop_reason,
+            saw_agent_settled=self._saw_agent_settled,
+            agent_settled_aborted=self._agent_settled_aborted,
+            auto_retry_failed=self._auto_retry_failed,
+            compactions=self._compactions,
+        )
 
-    return UsageSummary(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        first_prompt_tokens=first_prompt_tokens,
-        final_stop_reason=final_stop_reason,
-        saw_agent_settled=saw_agent_settled,
-        agent_settled_aborted=agent_settled_aborted,
-        auto_retry_failed=auto_retry_failed,
-    )
+
+def parse_jsonl_events(lines: Iterable[str]) -> UsageSummary:
+    """Parse pi JSONL event lines into final per-message usage and error signals."""
+    accumulator = EventStreamAccumulator()
+    for raw_line in lines:
+        accumulator.feed_line(raw_line)
+    return accumulator.finalize()
 
 
 def classify_agent_outcome(
-    timed_out: bool, returncode: int, usage: UsageSummary
+    timed_out: bool,
+    returncode: int,
+    usage: UsageSummary,
+    budget_exceeded: bool = False,
+    min_compactions: int = 0,
 ) -> Optional[str]:
-    """Return 'timeout' or 'error' if agent failed; None when ready to grade."""
+    """Return 'budget', 'timeout', 'error', or 'invalid'; None when ready to grade."""
+    if budget_exceeded:
+        return "budget"
     if timed_out:
         return "timeout"
     if returncode != 0:
@@ -831,6 +1010,8 @@ def classify_agent_outcome(
         return "error"
     if usage.final_stop_reason in ("error", "aborted"):
         return "error"
+    if usage.compactions < min_compactions:
+        return "invalid"
     return None
 
 
@@ -845,8 +1026,56 @@ def classify_grade_outcome(timed_out: bool, returncode: int) -> str:
     return "error"
 
 
+def wilson_interval_95(passed: int, total: int) -> Optional[tuple[float, float]]:
+    """Return the 95 % Wilson score interval in percentage points, or None if total <= 0."""
+    if total <= 0:
+        return None
+    p = passed / total
+    z = WILSON_Z_95
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / total + z2 / (4.0 * total * total)) / denom
+    low = max(0.0, (center - half) * 100.0)
+    high = min(100.0, (center + half) * 100.0)
+    return (low, high)
+
+
+def _format_per_task_lines(rows: Sequence[ResultRow]) -> list[str]:
+    """Build per-task passed-run summary lines in task order."""
+    tasks = sorted({row.task for row in rows})
+    by_task: dict[str, dict[str, list[int]]] = {task: {} for task in tasks}
+    for row in rows:
+        if row.status in COMPLETED_STATUSES:
+            counts = by_task[row.task].setdefault(row.setup, [0, 0])
+            counts[1] += 1
+            if row.status == "passed":
+                counts[0] += 1
+
+    lines: list[str] = []
+    for task in tasks:
+        setup_counts = by_task[task]
+        if not setup_counts:
+            lines.append(f"- {task}: no completed runs")
+        elif len(setup_counts) == 1:
+            setup, (passed, total) = next(iter(setup_counts.items()))
+            lines.append(f"- {task}: passed {passed}/{total} ({setup})")
+        else:
+            ordered = sorted(
+                setup_counts.items(),
+                key=lambda item: (item[1][0], item[0]),
+            )
+            low_setup, (low_passed, low_total) = ordered[0]
+            high_setup, (high_passed, high_total) = ordered[-1]
+            lines.append(
+                f"- {task}: passed {low_passed}/{low_total} ({low_setup}) "
+                f"to {high_passed}/{high_total} ({high_setup})"
+            )
+    return lines
+
+
 def format_summary(rows: Sequence[ResultRow]) -> str:
-    """Format the Markdown summary table and excluded error note."""
+    """Format the Markdown summary table, per-task lines, and status notes."""
     stats_map: dict[str, dict[str, Any]] = {}
     completed_keys = {
         (row.setup, row.task, row.pass_num)
@@ -854,6 +1083,8 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
         if row.status in COMPLETED_STATUSES
     }
     error_rows: list[ResultRow] = []
+    budget_count = 0
+    invalid_count = 0
 
     for row in rows:
         bucket = stats_map.setdefault(
@@ -874,6 +1105,10 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
                 bucket["passed_runs"] += 1
             if row.status == "timeout":
                 bucket["timeout_runs"] += 1
+            if row.status == "budget":
+                budget_count += 1
+            if row.status == "invalid":
+                invalid_count += 1
             bucket["total_duration"] += row.duration_sec
             bucket["total_tokens"] += row.input_tokens + row.output_tokens
             if row.cost_input_usd is None or row.cost_output_usd is None:
@@ -923,7 +1158,9 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             assert item.pass_rate is not None
             assert item.avg_time is not None
             assert item.avg_tokens is not None
-            pass_rate_str = f"{item.pass_rate:.1f}%"
+            interval = wilson_interval_95(item.passed_runs, item.completed_runs)
+            assert interval is not None
+            pass_rate_str = f"{item.pass_rate:.1f} % [{interval[0]:.1f}, {interval[1]:.1f}]"
             avg_time_str = f"{item.avg_time:.1f}s"
             avg_tokens_str = f"{item.avg_tokens:.0f}"
             if item.setup == "stock-pi":
@@ -944,13 +1181,25 @@ def format_summary(rows: Sequence[ResultRow]) -> str:
             f"{avg_time_str} | {item.timeout_runs} | {avg_tokens_str} | {delta_str} | {cost_str} |"
         )
 
+    per_task_lines = _format_per_task_lines(rows)
+    if per_task_lines:
+        lines.append("")
+        lines.extend(per_task_lines)
+
+    if error_rows or budget_count or invalid_count:
+        lines.append("")
     if error_rows:
         listed = ", ".join(
             f"{row.setup}/{row.task}#pass{row.pass_num}" for row in error_rows
         )
-        lines.append("")
         lines.append(
             f"Note: Excluded {len(error_rows)} error row(s): {listed}."
+        )
+    if budget_count:
+        lines.append(f"Note: Budget overruns: {budget_count} run(s).")
+    if invalid_count:
+        lines.append(
+            f"Note: Runs that did not meet the task's compaction requirement: {invalid_count}."
         )
 
     return "\n".join(lines)
@@ -1240,31 +1489,7 @@ def run_preflight(
     Returns the stripped output of ``pi --version`` inside the image, or ``""``
     if the version check fails.
     """
-    try:
-        info_proc = subprocess.run(
-            [_docker_bin(), "info"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except OSError as exc:
-        raise ConfigError(f"Docker CLI could not be executed: {exc}") from exc
-    if info_proc.returncode != 0:
-        detail = scrub_secret(info_proc.stderr.strip() or info_proc.stdout.strip(), api_key)
-        raise ConfigError(f"Docker daemon is not available: {detail}")
-
-    inspect_proc = subprocess.run(
-        [_docker_bin(), "image", "inspect", image],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if inspect_proc.returncode != 0:
-        raise ConfigError(f"Docker image not found: {image}")
+    _check_docker_and_image(image, secret=api_key)
 
     ps_proc = subprocess.run(
         [_docker_bin(), "ps", "--filter", "name=pi-eval-", "--format", "{{.Names}}"],
@@ -1371,6 +1596,7 @@ def _stream_pipe_to_file(
     log_path: Path,
     secret: Optional[str],
     collected_lines: Optional[list[str]] = None,
+    on_line: Optional[Any] = None,
 ) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
@@ -1387,6 +1613,8 @@ def _stream_pipe_to_file(
             log_file.flush()
             if collected_lines is not None:
                 collected_lines.append(cleaned)
+            if on_line is not None:
+                on_line(cleaned)
 
 
 def _run_container_streaming(
@@ -1398,9 +1626,27 @@ def _run_container_streaming(
     secret: Optional[str],
     tracker: ActiveContainerTracker,
     collect_stdout: bool = False,
+    max_tokens: int = 0,
+    budget_exceeded: Optional[threading.Event] = None,
 ) -> tuple[int, bool, float, list[str]]:
-    """Run a container, stream stdout/stderr line by line, and enforce timeout."""
+    """Run a container, stream stdout/stderr line by line, and enforce timeout/budget."""
     collected: list[str] = []
+    budget_callback = None
+    if max_tokens > 0:
+        accumulator = EventStreamAccumulator()
+        triggered = False
+        event = budget_exceeded if budget_exceeded is not None else threading.Event()
+
+        def _check_budget(line: str) -> None:
+            nonlocal triggered
+            accumulator.feed_line(line)
+            if not triggered and accumulator.running_total_tokens() > max_tokens:
+                triggered = True
+                event.set()
+                docker_kill_container(container_name)
+
+        budget_callback = _check_budget
+
     start = time.monotonic()
     proc = subprocess.Popen(
         _resolve_docker_cmd(cmd),
@@ -1413,7 +1659,13 @@ def _run_container_streaming(
 
     t_out = threading.Thread(
         target=_stream_pipe_to_file,
-        args=(proc.stdout, stdout_log, secret, collected if collect_stdout else None),
+        args=(
+            proc.stdout,
+            stdout_log,
+            secret,
+            collected if collect_stdout else None,
+            budget_callback,
+        ),
         daemon=True,
     )
     t_err = threading.Thread(
@@ -1463,11 +1715,14 @@ def execute_single_run(
     tracker: ActiveContainerTracker,
     pricing: Optional[PricingConfig] = None,
     pi_version: str = "",
+    max_tokens: int = 0,
 ) -> ResultRow:
     """Execute hook (if present), agent container, and grading container for one run."""
     setup_dir = setups_dir / spec.setup
     task_dir = tasks_dir / spec.task
     prompt_text = validate_task(task_dir)
+    task_settings = load_task_agent_settings(task_dir, model_id=model_id)
+    min_compactions = load_task_requirements(task_dir)
 
     setup_models_path = setup_dir / "models.json"
     models_doc = generate_models_json(
@@ -1538,6 +1793,8 @@ def execute_single_run(
                     pi_version=pi_version,
                 )
 
+        merge_task_settings_into_agent_dir(setup_dir, agent_dir, task_settings)
+
         agent_name = make_container_name("agent", spec.setup, spec.task, spec.pass_num)
         agent_cmd = build_agent_command(
             agent_name,
@@ -1549,16 +1806,35 @@ def execute_single_run(
             prompt_text,
             thinking=thinking,
         )
-        agent_rc, agent_timed_out, duration_sec, stdout_lines = _run_container_streaming(
-            agent_cmd,
-            agent_name,
-            stdout_log,
-            stderr_log,
-            timeout_sec=timeout_sec,
-            secret=api_key,
-            tracker=tracker,
-            collect_stdout=True,
-        )
+        budget_exceeded = threading.Event()
+        if max_tokens > 0:
+            agent_rc, agent_timed_out, duration_sec, stdout_lines = (
+                _run_container_streaming(
+                    agent_cmd,
+                    agent_name,
+                    stdout_log,
+                    stderr_log,
+                    timeout_sec=timeout_sec,
+                    secret=api_key,
+                    tracker=tracker,
+                    collect_stdout=True,
+                    max_tokens=max_tokens,
+                    budget_exceeded=budget_exceeded,
+                )
+            )
+        else:
+            agent_rc, agent_timed_out, duration_sec, stdout_lines = (
+                _run_container_streaming(
+                    agent_cmd,
+                    agent_name,
+                    stdout_log,
+                    stderr_log,
+                    timeout_sec=timeout_sec,
+                    secret=api_key,
+                    tracker=tracker,
+                    collect_stdout=True,
+                )
+            )
 
         usage = parse_jsonl_events(stdout_lines)
         cost_in, cost_out = compute_run_costs(
@@ -1569,7 +1845,11 @@ def execute_single_run(
             pricing,
         )
         agent_failure_status = classify_agent_outcome(
-            agent_timed_out, agent_rc, usage
+            agent_timed_out,
+            agent_rc,
+            usage,
+            budget_exceeded=budget_exceeded.is_set(),
+            min_compactions=min_compactions,
         )
         if agent_failure_status is not None:
             return ResultRow(
@@ -1588,6 +1868,7 @@ def execute_single_run(
                 cost_output_usd=cost_out,
                 model=model_id,
                 pi_version=pi_version,
+                compactions=usage.compactions,
             )
 
         try:
@@ -1619,6 +1900,7 @@ def execute_single_run(
                 cost_output_usd=cost_out,
                 model=model_id,
                 pi_version=pi_version,
+                compactions=usage.compactions,
             )
 
         grade_name = make_container_name("grade", spec.setup, spec.task, spec.pass_num)
@@ -1662,6 +1944,7 @@ def execute_single_run(
             cost_output_usd=cost_out,
             model=model_id,
             pi_version=pi_version,
+            compactions=usage.compactions,
         )
     finally:
         if keep_workdirs:
@@ -1747,6 +2030,522 @@ def run_dry_run(
         print(f"  grade: {scrub_secret(_format_cmd_for_display(grade_cmd), api_key)}")
 
 
+@dataclass(frozen=True)
+class SetupReportEntry:
+    """Static setup inspection metrics extracted from the first provider request."""
+
+    setup: str
+    system_prompt_chars: int
+    est_tokens: int
+    tools: int
+    tool_schema_chars: int
+    tool_names: tuple[str, ...]
+    skills: int
+    skills_source: str
+    packages: tuple[str, ...]
+    system_prompt_text: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize entry for --report-json (never includes headers or credentials)."""
+        return {
+            "setup": self.setup,
+            "system_prompt_chars": self.system_prompt_chars,
+            "est_tokens": self.est_tokens,
+            "tools": self.tools,
+            "tool_schema_chars": self.tool_schema_chars,
+            "tool_names": list(self.tool_names),
+            "skills": self.skills,
+            "skills_source": self.skills_source,
+            "packages": list(self.packages),
+            "system_prompt_text": self.system_prompt_text,
+        }
+
+
+class _CaptureState:
+    """Thread-safe container for the first captured chat completion payload."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._payload: Optional[dict[str, Any]] = None
+        self._error: Optional[str] = None
+        self.event = threading.Event()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._payload = None
+            self._error = None
+            self.event.clear()
+
+    def record(self, raw_body: bytes) -> None:
+        with self._lock:
+            if self.event.is_set():
+                return
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._error = f"Captured request body is not valid JSON: {exc}"
+                self.event.set()
+                return
+            if not isinstance(parsed, dict):
+                self._error = "Captured request body must be a JSON object"
+                self.event.set()
+                return
+            # Retain only message texts and tool schemas; discard all other fields.
+            messages = parsed.get("messages")
+            tools = parsed.get("tools")
+            system_messages: list[dict[str, Any]] = []
+            if isinstance(messages, list):
+                for msg in messages:
+                    if isinstance(msg, dict) and msg.get("role") == "system":
+                        system_messages.append(
+                            {"role": "system", "content": msg.get("content", "")}
+                        )
+            clean_tools = tools if isinstance(tools, list) else []
+            self._payload = {
+                "messages": system_messages,
+                "tools": clean_tools,
+            }
+            self.event.set()
+
+    def get(self) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        with self._lock:
+            return self._payload, self._error
+
+
+class RequestCaptureServer:
+    """Localhost-only HTTP server capturing the first /v1/chat/completions body."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
+        if host != "127.0.0.1":
+            raise ValueError("Capture server must bind to 127.0.0.1 only")
+        self.state = _CaptureState()
+        state = self.state
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                raw_len = self.headers.get("Content-Length", "0")
+                try:
+                    content_length = max(0, int(raw_len))
+                except ValueError:
+                    content_length = 0
+                body = self.rfile.read(content_length) if content_length > 0 else b""
+                if self.path.split("?", 1)[0].rstrip("/") == "/v1/chat/completions":
+                    state.record(body)
+                # Always reject with 400 and never inspect, log, or retain headers.
+                err_body = (
+                    b'{"error":{"message":"static setup report capture",'
+                    b'"type":"invalid_request_error"}}'
+                )
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                # Suppress request logging so no headers or URLs reach stderr.
+                return
+
+        self._server = http.server.ThreadingHTTPServer((host, port), _Handler)
+        self.port: int = int(self._server.server_address[1])
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def reset(self) -> None:
+        self.state.reset()
+
+    def wait_for_capture(self, timeout_sec: float) -> bool:
+        return self.state.event.wait(timeout=timeout_sec)
+
+    def captured(self) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        return self.state.get()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def _extract_system_prompt_text(payload: dict[str, Any]) -> str:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return ""
+    parts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "system":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            text_chunks = [
+                str(item.get("text", ""))
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text"
+            ]
+            if text_chunks:
+                parts.append("".join(text_chunks))
+            else:
+                parts.append(json.dumps(content))
+        elif content is not None:
+            parts.append(json.dumps(content))
+    return "\n".join(parts)
+
+
+def count_skills_from_prompt_or_dir(
+    system_prompt_text: str, agent_dir: Optional[Path]
+) -> tuple[int, str]:
+    """Count offered skills from <available_skills> or fall back to skills/*/SKILL.md."""
+    block_match = re.search(
+        r"<available_skills>(.*?)</available_skills>",
+        system_prompt_text,
+        flags=re.DOTALL,
+    )
+    if block_match is not None:
+        skill_tags = re.findall(r"<skill>", block_match.group(1))
+        return len(skill_tags), "prompt"
+
+    if agent_dir is not None:
+        skills_dir = agent_dir / "skills"
+        if skills_dir.is_dir():
+            count = sum(1 for p in skills_dir.glob("*/SKILL.md") if p.is_file())
+            return count, "agent_dir"
+    return 0, "agent_dir"
+
+
+def _read_setup_packages(agent_dir: Path, setup_dir: Path) -> tuple[str, ...]:
+    for candidate in (agent_dir / "settings.json", setup_dir / "settings.json"):
+        if candidate.is_file():
+            data = _load_plain_json_object(candidate, f"settings.json ({candidate})")
+            pkgs = data.get("packages")
+            if isinstance(pkgs, list):
+                return tuple(str(item) for item in pkgs)
+            return ()
+    return ()
+
+
+def parse_captured_request(
+    setup: str,
+    payload: dict[str, Any],
+    agent_dir: Optional[Path] = None,
+    packages: Sequence[str] = (),
+) -> SetupReportEntry:
+    """Parse system prompt, tool schemas, and skills count from a captured request."""
+    system_prompt_text = _extract_system_prompt_text(payload)
+    system_prompt_chars = len(system_prompt_text)
+    est_tokens = system_prompt_chars // 4
+
+    raw_tools = payload.get("tools")
+    tools_list = raw_tools if isinstance(raw_tools, list) else []
+    tool_schema_chars = len(json.dumps(tools_list))
+    tool_names: list[str] = []
+    for item in tools_list:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            tool_names.append(fn["name"])
+        elif isinstance(item.get("name"), str):
+            tool_names.append(item["name"])
+
+    skills_count, skills_source = count_skills_from_prompt_or_dir(
+        system_prompt_text, agent_dir
+    )
+    return SetupReportEntry(
+        setup=setup,
+        system_prompt_chars=system_prompt_chars,
+        est_tokens=est_tokens,
+        tools=len(tools_list),
+        tool_schema_chars=tool_schema_chars,
+        tool_names=tuple(tool_names),
+        skills=skills_count,
+        skills_source=skills_source,
+        packages=tuple(packages),
+        system_prompt_text=system_prompt_text,
+    )
+
+
+def format_setup_report_table(entries: Sequence[SetupReportEntry]) -> str:
+    """Format static setup report entries as a Markdown table."""
+    lines = [
+        "| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for entry in entries:
+        pkgs_str = ", ".join(entry.packages) if entry.packages else "none"
+        lines.append(
+            f"| {entry.setup} | {entry.system_prompt_chars} | {entry.est_tokens} | "
+            f"{entry.tools} | {entry.tool_schema_chars} | "
+            f"{entry.skills} ({entry.skills_source}) | {pkgs_str} |"
+        )
+    return "\n".join(lines)
+
+
+def write_setup_report_json(
+    report_path: Path, entries: Sequence[SetupReportEntry]
+) -> None:
+    """Atomically write static setup report JSON without headers or credentials."""
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"setups": [entry.to_dict() for entry in entries]}
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(report_path.parent),
+        prefix=f".{report_path.name}.",
+        suffix=".tmp",
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(doc, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, report_path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def _report_probe_uses_host_network() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def build_report_probe_command(
+    container_name: str,
+    workspace_dir: Path,
+    setup_dir: Path,
+    agent_dir: Path,
+    image: str,
+    model_id: str,
+    *,
+    resolve: bool = True,
+    use_host_network: Optional[bool] = None,
+) -> list[str]:
+    """Build docker run argv for a static setup report probe container."""
+    host_net = (
+        _report_probe_uses_host_network()
+        if use_host_network is None
+        else use_host_network
+    )
+    net_args = (
+        ["--network", "host"]
+        if host_net
+        else ["--add-host", "host.docker.internal:host-gateway"]
+    )
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        *net_args,
+        *_host_user_args(),
+        "-e",
+        "HOME=/pi-agent",
+        "-e",
+        "EVAL_API_KEY",
+        "-w",
+        "/workspace",
+        "--mount",
+        _bind_mount_arg(workspace_dir, "/workspace", readonly=False, resolve=resolve),
+        "--mount",
+        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True, resolve=resolve),
+        "--mount",
+        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False, resolve=resolve),
+        image,
+        "bash",
+        "/usr/local/bin/eval-agent",
+        "--model",
+        f"eval/{model_id}",
+        "--",
+        "probe",
+    ]
+
+
+def _check_docker_and_image(image: str, secret: Optional[str] = None) -> None:
+    try:
+        info_proc = subprocess.run(
+            [_docker_bin(), "info"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except OSError as exc:
+        raise ConfigError(f"Docker CLI could not be executed: {exc}") from exc
+    if info_proc.returncode != 0:
+        detail = scrub_secret(
+            info_proc.stderr.strip() or info_proc.stdout.strip(), secret
+        )
+        raise ConfigError(f"Docker daemon is not available: {detail}")
+
+    inspect_proc = subprocess.run(
+        [_docker_bin(), "image", "inspect", image],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if inspect_proc.returncode != 0:
+        raise ConfigError(f"Docker image not found: {image}")
+
+
+def run_setup_report(
+    *,
+    setups: Sequence[str],
+    setups_dir: Path,
+    image: str,
+    model_id: str,
+    template_path: Optional[Path],
+    tracker: ActiveContainerTracker,
+    timeout_sec: int = DEFAULT_REPORT_TIMEOUT,
+) -> list[SetupReportEntry]:
+    """Probe each setup against a localhost capture server without making model calls."""
+    for setup in setups:
+        validate_setup(setups_dir / setup)
+    dummy_key = f"report-dummy-{uuid.uuid4().hex}"
+    _check_docker_and_image(image, secret=dummy_key)
+
+    server = RequestCaptureServer(host="127.0.0.1", port=0)
+    server.start()
+    entries: list[SetupReportEntry] = []
+    try:
+        use_host_network = _report_probe_uses_host_network()
+        probe_host = "127.0.0.1" if use_host_network else "host.docker.internal"
+        base_url = f"http://{probe_host}:{server.port}/v1"
+        for setup in setups:
+            setup_dir = setups_dir / setup
+            setup_models_path = setup_dir / "models.json"
+            models_doc = generate_models_json(
+                base_url=base_url,
+                model_id=model_id,
+                setup_models_path=setup_models_path if setup_models_path.exists() else None,
+                template_path=template_path,
+            )
+            temp_root = Path(
+                tempfile.mkdtemp(prefix=f"pi_eval_report_{_sanitize_name_part(setup)}_")
+            )
+            try:
+                workspace_dir = temp_root / "workspace"
+                agent_dir = temp_root / "pi-agent"
+                workspace_dir.mkdir(parents=True, exist_ok=True)
+                agent_dir.mkdir(parents=True, exist_ok=True)
+                (agent_dir / "models.json").write_text(
+                    json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
+                )
+
+                hook_script = setup_dir / "hooks" / "setup.sh"
+                if hook_script.is_file():
+                    hook_name = make_container_name("report-hook", setup, "probe", 1)
+                    hook_cmd = build_hook_command(hook_name, setup_dir, agent_dir, image)
+                    hook_out = temp_root / "hook.log"
+                    hook_err = temp_root / "hook.stderr.log"
+                    hook_rc, _, _, _ = _run_container_streaming(
+                        hook_cmd,
+                        hook_name,
+                        hook_out,
+                        hook_err,
+                        timeout_sec=None,
+                        secret=dummy_key,
+                        tracker=tracker,
+                        collect_stdout=False,
+                    )
+                    if hook_rc != 0:
+                        detail = ""
+                        if hook_err.is_file():
+                            detail = scrub_secret(
+                                hook_err.read_text(encoding="utf-8", errors="replace").strip(),
+                                dummy_key,
+                            )
+                        raise ConfigError(
+                            f"Setup hook failed for {setup} (exit {hook_rc}): {detail}"
+                        )
+
+                packages = _read_setup_packages(agent_dir, setup_dir)
+                server.reset()
+                cname = make_container_name("report", setup, "probe", 1)
+                cmd = _resolve_docker_cmd(
+                    build_report_probe_command(
+                        cname,
+                        workspace_dir,
+                        setup_dir,
+                        agent_dir,
+                        image,
+                        model_id,
+                        use_host_network=use_host_network,
+                    )
+                )
+                probe_env = os.environ.copy()
+                probe_env["EVAL_API_KEY"] = dummy_key
+                out_log = temp_root / "probe.stdout.log"
+                err_log = temp_root / "probe.stderr.log"
+                with out_log.open("wb") as out_handle, err_log.open("wb") as err_handle:
+                    proc = subprocess.Popen(
+                        cmd,
+                        env=probe_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_handle,
+                        stderr=err_handle,
+                    )
+                    tracker.set(cname, proc)
+                    try:
+                        deadline = time.monotonic() + timeout_sec
+                        captured = False
+                        while time.monotonic() < deadline:
+                            remaining = max(0.05, min(0.2, deadline - time.monotonic()))
+                            if server.wait_for_capture(remaining):
+                                captured = True
+                                break
+                            if proc.poll() is not None:
+                                break
+                    finally:
+                        docker_kill_container(cname)
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        tracker.set(None, None)
+
+                if not captured:
+                    err_detail = err_log.read_text(encoding="utf-8", errors="replace").strip()
+                    out_detail = out_log.read_text(encoding="utf-8", errors="replace").strip()
+                    if not err_detail and out_detail:
+                        err_detail = out_detail[-1000:]
+                    detail = scrub_secret(err_detail, dummy_key)
+                    raise ConfigError(
+                        f"Static setup report did not capture a request for {setup} "
+                        f"within {timeout_sec}s. {detail}".strip()
+                    )
+
+                payload, cap_err = server.captured()
+                if cap_err is not None or payload is None:
+                    raise ConfigError(
+                        f"Static setup report capture failed for {setup}: {cap_err or 'empty payload'}"
+                    )
+                entries.append(
+                    parse_captured_request(
+                        setup=setup,
+                        payload=payload,
+                        agent_dir=agent_dir,
+                        packages=packages,
+                    )
+                )
+            finally:
+                shutil.rmtree(temp_root, ignore_errors=True)
+    finally:
+        server.close()
+    return entries
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -1793,6 +2592,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Validate setups, tasks, and plan without calling Docker or a model",
     )
     parser.add_argument(
+        "--report-setups",
+        action="store_true",
+        help="Capture and print static system prompt, tool, and skill overhead per setup",
+    )
+    parser.add_argument(
+        "--report-json",
+        type=Path,
+        default=None,
+        help="Optional path to write full JSON output for --report-setups",
+    )
+    parser.add_argument(
         "--setups",
         default="all",
         help="Comma-separated setup names or 'all' (default: all)",
@@ -1812,6 +2622,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_GRADE_TIMEOUT,
         help=f"Grading container timeout in seconds (default: {DEFAULT_GRADE_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Per-run token budget cap (0 disables cap; default: {DEFAULT_MAX_TOKENS})",
     )
     parser.add_argument(
         "--thinking",
@@ -1849,6 +2665,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise ConfigError("--timeout must be at least 1")
         if args.grade_timeout < 1:
             raise ConfigError("--grade-timeout must be at least 1")
+        if args.max_tokens < 0:
+            raise ConfigError("--max-tokens must be 0 or greater")
+        if args.report_json is not None and not args.report_setups:
+            raise ConfigError("--report-json requires --report-setups")
+
+        if args.report_setups:
+            setup_filter = parse_filter_arg(args.setups)
+            setups = discover_setups(args.setups_dir, setup_filter)
+            if args.models_template is not None:
+                load_models_template(args.models_template, DEFAULT_BASE_URL, model_id)
+            tracker = ActiveContainerTracker()
+            prev_sigterm = None
+            if hasattr(signal, "SIGTERM"):
+                def _sigterm_report(_signum: int, _frame: Any) -> None:
+                    raise KeyboardInterrupt()
+                prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_report)
+            try:
+                entries = run_setup_report(
+                    setups=setups,
+                    setups_dir=args.setups_dir,
+                    image=args.image,
+                    model_id=model_id,
+                    template_path=args.models_template,
+                    tracker=tracker,
+                )
+            except KeyboardInterrupt:
+                tracker.cleanup()
+                print("\nInterrupted; cleaned up active container.", file=sys.stderr)
+                return 130
+            except BaseException:
+                tracker.cleanup()
+                raise
+            finally:
+                if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+            if args.report_json is not None:
+                write_setup_report_json(args.report_json, entries)
+            print(format_setup_report_table(entries))
+            return 0
 
         existing_rows, completed_keys, had_torn_last_line = _read_results_with_status(
             args.results
@@ -1951,6 +2806,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     tracker=tracker,
                     pricing=pricing,
                     pi_version=pi_version,
+                    max_tokens=args.max_tokens,
                 )
                 append_result_row(args.results, row, secret=api_key)
                 existing_rows.append(row)

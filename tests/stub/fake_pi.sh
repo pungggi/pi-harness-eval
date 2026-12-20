@@ -149,6 +149,12 @@ case "$mode" in
     printf '%s\n' '{"type":"message_update","usage":{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"hanging"}}'
     sleep 120
     ;;
+  spend)
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
+    printf '%s\n' '{"type":"message_update","usage":{"input":400,"output":100,"cacheRead":200,"cacheWrite":50,"totalTokens":750},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"spending"}}'
+    sleep 120
+    ;;
   error)
     emit_header
     printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"error"}}'

@@ -21,7 +21,12 @@ on:
       timeout:
         description: Per-run agent timeout in seconds
         required: true
-        default: "300"
+        default: "600"
+        type: string
+      max_tokens:
+        description: Optional per-run token budget cap (0 disables cap)
+        required: false
+        default: "0"
         type: string
       price_input:
         description: Optional input token price in USD per 1M tokens
@@ -79,12 +84,18 @@ jobs:
           INPUT_TASKS: ${{ inputs.tasks }}
           INPUT_PASSES: ${{ inputs.passes }}
           INPUT_TIMEOUT: ${{ inputs.timeout }}
+          INPUT_MAX_TOKENS: ${{ inputs.max_tokens }}
         run: |
+          extra_args=()
+          if [ -n "$INPUT_MAX_TOKENS" ] && [ "$INPUT_MAX_TOKENS" != "0" ]; then
+            extra_args+=(--max-tokens "$INPUT_MAX_TOKENS")
+          fi
           python3 eval_runner.py \
             --setups "$INPUT_SETUPS" \
             --tasks "$INPUT_TASKS" \
             --passes "$INPUT_PASSES" \
-            --timeout "$INPUT_TIMEOUT"
+            --timeout "$INPUT_TIMEOUT" \
+            "${extra_args[@]}"
       - name: Publish summary table
         if: always()
         run: |
