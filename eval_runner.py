@@ -1,0 +1,1673 @@
+#!/usr/bin/env python3
+"""Standard-library evaluation runner for pi-harness-eval."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Iterable, Optional, Sequence
+import uuid
+
+DEFAULT_BASE_URL = "https://api.cheapestinference.com/v1"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
+DEFAULT_PASSES = 3
+DEFAULT_TIMEOUT = 300
+DEFAULT_GRADE_TIMEOUT = 120
+DEFAULT_SETUPS_DIR = Path("setups")
+DEFAULT_TASKS_DIR = Path("tasks")
+DEFAULT_RESULTS_PATH = Path("results.csv")
+DEFAULT_IMAGE = "pi-eval-runner"
+DEFAULT_LOGS_DIR = Path("logs")
+
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+CSV_COLUMNS = [
+    "setup",
+    "task",
+    "pass_num",
+    "passed",
+    "duration_sec",
+    "input_tokens",
+    "output_tokens",
+    "status",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "first_prompt_tokens",
+]
+LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
+
+COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout"})
+VALID_STATUSES = frozenset({"passed", "failed", "timeout", "error"})
+
+
+class ConfigError(Exception):
+    """Raised when CLI arguments, configuration, or environment are invalid."""
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """Single planned evaluation run."""
+
+    setup: str
+    task: str
+    pass_num: int
+
+
+@dataclass(frozen=True)
+class ResultRow:
+    """One recorded evaluation result row."""
+
+    setup: str
+    task: str
+    pass_num: int
+    passed: bool
+    duration_sec: float
+    input_tokens: int
+    output_tokens: int
+    status: str
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    first_prompt_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class UsageSummary:
+    """Aggregated token usage and termination state parsed from pi JSONL."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    first_prompt_tokens: int
+    final_stop_reason: Optional[str]
+    saw_agent_settled: bool
+    agent_settled_aborted: bool
+    auto_retry_failed: bool
+
+
+@dataclass(frozen=True)
+class SetupStats:
+    """Aggregated metrics for one setup in the summary table."""
+
+    setup: str
+    completed_runs: int
+    passed_runs: int
+    timeout_runs: int
+    total_duration: float
+    total_tokens: int
+
+    @property
+    def pass_rate(self) -> Optional[float]:
+        if self.completed_runs == 0:
+            return None
+        return (self.passed_runs / self.completed_runs) * 100.0
+
+    @property
+    def avg_time(self) -> Optional[float]:
+        if self.completed_runs == 0:
+            return None
+        return self.total_duration / self.completed_runs
+
+    @property
+    def avg_tokens(self) -> Optional[float]:
+        if self.completed_runs == 0:
+            return None
+        return self.total_tokens / self.completed_runs
+
+
+def scrub_secret(text: str, secret: Optional[str]) -> str:
+    """Replace any non-empty secret value in text with [REDACTED]."""
+    if secret:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _int_field(mapping: dict[str, Any], key: str) -> int:
+    value = mapping.get(key, 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value)
+
+
+def parse_filter_arg(raw: str) -> Optional[list[str]]:
+    """Parse --setups / --tasks filter strings; return None for 'all'."""
+    stripped = raw.strip()
+    if not stripped:
+        raise ConfigError("Filter value cannot be empty; pass 'all' or names.")
+    if stripped.lower() == "all":
+        return None
+    items = [part.strip() for part in stripped.split(",") if part.strip()]
+    if not items:
+        raise ConfigError("Filter value contained no valid names.")
+    return items
+
+
+def discover_setups(
+    setups_dir: Path, filter_names: Optional[list[str]] = None
+) -> list[str]:
+    """Discover setup directories, placing stock-pi first and sorting the rest."""
+    if not setups_dir.is_dir():
+        raise ConfigError(f"Setups directory not found: {setups_dir}")
+
+    available = {
+        entry.name
+        for entry in setups_dir.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    }
+    if not available:
+        raise ConfigError(f"No setup directories found in {setups_dir}")
+
+    if filter_names is not None:
+        missing = [name for name in filter_names if name not in available]
+        if missing:
+            raise ConfigError(
+                f"Unknown setup(s) in {setups_dir}: {', '.join(missing)}"
+            )
+        selected = set(filter_names)
+    else:
+        selected = available
+
+    ordered: list[str] = []
+    if "stock-pi" in selected:
+        ordered.append("stock-pi")
+    ordered.extend(sorted(name for name in selected if name != "stock-pi"))
+    return ordered
+
+
+def discover_tasks(
+    tasks_dir: Path, filter_names: Optional[list[str]] = None
+) -> list[str]:
+    """Discover task directories sorted alphabetically."""
+    if not tasks_dir.is_dir():
+        raise ConfigError(f"Tasks directory not found: {tasks_dir}")
+
+    available = {
+        entry.name
+        for entry in tasks_dir.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    }
+    if not available:
+        raise ConfigError(f"No task directories found in {tasks_dir}")
+
+    if filter_names is not None:
+        missing = [name for name in filter_names if name not in available]
+        if missing:
+            raise ConfigError(
+                f"Unknown task(s) in {tasks_dir}: {', '.join(missing)}"
+            )
+        selected = set(filter_names)
+    else:
+        selected = available
+
+    return sorted(selected)
+
+
+def validate_setup(setup_dir: Path) -> None:
+    """Validate optional setup configuration files such as models.json."""
+    models_path = setup_dir / "models.json"
+    if models_path.exists():
+        _load_json_dict(models_path, f"setup models.json ({models_path})")
+
+
+def validate_task(task_dir: Path) -> str:
+    """Validate task directory layout and return prompt text."""
+    prompt_path = task_dir / "prompt.txt"
+    if not prompt_path.is_file():
+        raise ConfigError(f"Missing prompt.txt in task {task_dir}")
+    try:
+        prompt_bytes = prompt_path.read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"Cannot read {prompt_path}: {exc}") from exc
+
+    if prompt_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ConfigError(f"UTF-8 BOM is not allowed in {prompt_path}")
+    if b"\r" in prompt_bytes:
+        raise ConfigError(f"CRLF line endings are not allowed in {prompt_path}")
+    try:
+        prompt_text = prompt_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Invalid UTF-8 in {prompt_path}: {exc}") from exc
+
+    if not prompt_text.strip():
+        raise ConfigError(f"Empty prompt in {prompt_path}")
+    if prompt_text.startswith("@"):
+        raise ConfigError(
+            f"prompt.txt must not start with '@' (pi treats it as a file path): {prompt_path}"
+        )
+
+    repo_dir = task_dir / "repo"
+    if not repo_dir.is_dir():
+        raise ConfigError(f"Missing repo/ directory in task {task_dir}")
+
+    tests_dir = task_dir / "tests"
+    if not tests_dir.is_dir():
+        raise ConfigError(f"Missing tests/ directory in task {task_dir}")
+
+    hidden_script = task_dir / "test_hidden.sh"
+    if not hidden_script.is_file():
+        raise ConfigError(f"Missing test_hidden.sh in task {task_dir}")
+    try:
+        script_bytes = hidden_script.read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"Cannot read {hidden_script}: {exc}") from exc
+    if b"\r" in script_bytes:
+        raise ConfigError(f"CRLF line endings are not allowed in {hidden_script}")
+
+    return prompt_text
+
+
+def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Invalid {label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"Invalid {label}: top-level JSON value must be an object")
+    providers = data.get("providers")
+    if providers is not None and not isinstance(providers, dict):
+        raise ConfigError(f"Invalid {label}: 'providers' must be a JSON object")
+    return data
+
+
+def _substitute_placeholders(value: Any, replacements: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        out = value
+        for token, replacement in replacements.items():
+            out = out.replace(token, replacement)
+        return out
+    if isinstance(value, list):
+        return [_substitute_placeholders(item, replacements) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _substitute_placeholders(item, replacements)
+            for key, item in value.items()
+        }
+    return value
+
+
+def build_eval_models_doc(base_url: str, model_id: str) -> dict[str, Any]:
+    """Build the default eval provider models.json document."""
+    return {
+        "providers": {
+            "eval": {
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "apiKey": "$EVAL_API_KEY",
+                "compat": {
+                    "maxTokensField": "max_tokens",
+                    "supportsReasoningEffort": True,
+                    "thinkingFormat": "openai",
+                },
+                "models": [
+                    {
+                        "id": model_id,
+                        "name": model_id,
+                        "reasoning": True,
+                        "thinkingLevelMap": {
+                            "off": None,
+                            "minimal": "low",
+                            "low": "low",
+                            "medium": "medium",
+                            "high": "high",
+                            "xhigh": "high",
+                            "max": "high",
+                        },
+                        "input": ["text", "image"],
+                        "cost": {
+                            "input": 0,
+                            "output": 0,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                        },
+                        "contextWindow": 1000000,
+                        "maxTokens": 65536,
+                    }
+                ],
+            }
+        }
+    }
+
+
+def load_models_template(
+    template_path: Path, base_url: str, model_id: str
+) -> dict[str, Any]:
+    """Load and validate a --models-template file with placeholder substitution."""
+    if not template_path.is_file():
+        raise ConfigError(f"Models template not found: {template_path}")
+    raw_doc = _load_json_dict(template_path, f"models template ({template_path})")
+    replacements = {
+        "{{EVAL_BASE_URL}}": base_url,
+        "{{EVAL_MODEL}}": model_id,
+        "{{EVAL_API_KEY}}": "$EVAL_API_KEY",
+    }
+    rendered = _substitute_placeholders(raw_doc, replacements)
+    providers = rendered.get("providers")
+    if not isinstance(providers, dict) or not isinstance(providers.get("eval"), dict):
+        raise ConfigError(
+            f"Models template {template_path} must define a 'providers.eval' object"
+        )
+    return rendered
+
+
+def generate_models_json(
+    base_url: str,
+    model_id: str,
+    setup_models_path: Optional[Path] = None,
+    template_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Generate final models.json content where the eval provider always wins."""
+    if template_path is not None:
+        eval_doc = load_models_template(template_path, base_url, model_id)
+    else:
+        eval_doc = build_eval_models_doc(base_url, model_id)
+
+    merged: dict[str, Any] = {}
+    merged_providers: dict[str, Any] = {}
+
+    if setup_models_path is not None and setup_models_path.exists():
+        setup_doc = _load_json_dict(
+            setup_models_path, f"setup models.json ({setup_models_path})"
+        )
+        for key, value in setup_doc.items():
+            if key != "providers":
+                merged[key] = value
+        setup_providers = setup_doc.get("providers")
+        if isinstance(setup_providers, dict):
+            for provider_name, provider_cfg in setup_providers.items():
+                if provider_name != "eval":
+                    merged_providers[provider_name] = provider_cfg
+
+    for key, value in eval_doc.items():
+        if key != "providers":
+            merged[key] = value
+
+    for provider_name, provider_cfg in eval_doc["providers"].items():
+        merged_providers[provider_name] = provider_cfg
+
+    merged["providers"] = merged_providers
+    return merged
+
+
+def build_plan(setups: list[str], tasks: list[str], passes: int) -> list[RunSpec]:
+    """Build the ordered list of runs: setups -> tasks -> 1..passes."""
+    plan: list[RunSpec] = []
+    for setup in setups:
+        for task in tasks:
+            for pass_num in range(1, passes + 1):
+                plan.append(RunSpec(setup=setup, task=task, pass_num=pass_num))
+    return plan
+
+
+def _parse_csv_row(fields: list[str]) -> ResultRow:
+    if len(fields) not in (8, 11):
+        raise ValueError(f"Unexpected column count {len(fields)}")
+
+    setup = fields[0]
+    task = fields[1]
+    if not setup or not task:
+        raise ValueError("Empty setup or task")
+    pass_num = int(fields[2])
+    if pass_num < 1:
+        raise ValueError("pass_num must be >= 1")
+
+    passed_raw = fields[3].strip().lower()
+    if passed_raw not in ("true", "false"):
+        raise ValueError(f"Invalid passed value: {fields[3]}")
+    passed = passed_raw == "true"
+
+    duration_sec = float(fields[4])
+    input_tokens = int(fields[5])
+    output_tokens = int(fields[6])
+    status = fields[7].strip()
+    if status not in VALID_STATUSES:
+        raise ValueError(f"Invalid status: {status}")
+
+    if len(fields) == 11:
+        cache_read_tokens = int(fields[8])
+        cache_write_tokens = int(fields[9])
+        first_prompt_tokens = int(fields[10])
+    else:
+        cache_read_tokens = 0
+        cache_write_tokens = 0
+        first_prompt_tokens = 0
+
+    return ResultRow(
+        setup=setup,
+        task=task,
+        pass_num=pass_num,
+        passed=passed,
+        duration_sec=duration_sec,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        status=status,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        first_prompt_tokens=first_prompt_tokens,
+    )
+
+
+def load_results(
+    results_path: Path,
+) -> tuple[list[ResultRow], set[tuple[str, str, int]]]:
+    """Load results CSV, tolerating 8-column legacy rows and a torn last line."""
+    rows, completed_keys, _ = _read_results_with_status(results_path)
+    return rows, completed_keys
+
+
+def _read_results_with_status(
+    results_path: Path,
+) -> tuple[list[ResultRow], set[tuple[str, str, int]], bool]:
+    if not results_path.exists():
+        return [], set(), False
+    raw_text = results_path.read_text(encoding="utf-8", errors="replace")
+    if not raw_text.strip():
+        return [], set(), False
+
+    parsed_csv = [row for row in csv.reader(raw_text.splitlines()) if row]
+    if not parsed_csv:
+        return [], set(), False
+
+    start_idx = 0
+    first_row = parsed_csv[0]
+    if first_row == CSV_COLUMNS or first_row == LEGACY_CSV_COLUMNS:
+        start_idx = 1
+    elif first_row and first_row[0] == "setup" and first_row[1:3] == ["task", "pass_num"]:
+        raise ConfigError(f"Unsupported CSV header in {results_path}: {first_row}")
+
+    rows: list[ResultRow] = []
+    had_torn_last_line = False
+    for idx in range(start_idx, len(parsed_csv)):
+        is_last = idx == len(parsed_csv) - 1
+        fields = parsed_csv[idx]
+        try:
+            row = _parse_csv_row(fields)
+        except ValueError as exc:
+            if is_last:
+                had_torn_last_line = True
+                print(
+                    f"Warning: ignoring torn last line in {results_path}: {exc}",
+                    file=sys.stderr,
+                )
+                break
+            raise ConfigError(
+                f"Malformed CSV row {idx + 1} in {results_path}: {exc}"
+            ) from exc
+        rows.append(row)
+
+    completed_keys = {
+        (row.setup, row.task, row.pass_num)
+        for row in rows
+        if row.status in COMPLETED_STATUSES
+    }
+    return rows, completed_keys, had_torn_last_line
+
+
+def rewrite_clean_results(results_path: Path, rows: Sequence[ResultRow]) -> None:
+    """Rewrite results CSV cleanly after dropping a torn trailing line."""
+    with results_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(CSV_COLUMNS)
+        for row in rows:
+            writer.writerow(
+                [
+                    row.setup,
+                    row.task,
+                    str(row.pass_num),
+                    "true" if row.passed else "false",
+                    f"{row.duration_sec:.1f}",
+                    str(row.input_tokens),
+                    str(row.output_tokens),
+                    row.status,
+                    str(row.cache_read_tokens),
+                    str(row.cache_write_tokens),
+                    str(row.first_prompt_tokens),
+                ]
+            )
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def append_result_row(
+    results_path: Path, row: ResultRow, secret: Optional[str] = None
+) -> None:
+    """Append one result row immediately with header-once and fsync durability."""
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    needs_header = not results_path.exists() or results_path.stat().st_size == 0
+
+    if not needs_header:
+        with results_path.open("rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            last_byte = rf.read(1)
+        if last_byte != b"\n":
+            with results_path.open("ab") as af:
+                af.write(b"\n")
+                af.flush()
+                os.fsync(af.fileno())
+
+    with results_path.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        if needs_header:
+            writer.writerow(CSV_COLUMNS)
+        writer.writerow(
+            [
+                scrub_secret(row.setup, secret),
+                scrub_secret(row.task, secret),
+                str(row.pass_num),
+                "true" if row.passed else "false",
+                f"{row.duration_sec:.1f}",
+                str(row.input_tokens),
+                str(row.output_tokens),
+                row.status,
+                str(row.cache_read_tokens),
+                str(row.cache_write_tokens),
+                str(row.first_prompt_tokens),
+            ]
+        )
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def parse_jsonl_events(lines: Iterable[str]) -> UsageSummary:
+    """Parse pi JSONL event lines into final per-message usage and error signals."""
+    in_assistant = False
+    current_usage: Optional[dict[str, Any]] = None
+    current_stop_reason: Optional[str] = None
+    assistant_usages: list[dict[str, Any]] = []
+    final_stop_reason: Optional[str] = None
+    saw_agent_settled = False
+    agent_settled_aborted = False
+    auto_retry_failed = False
+
+    def finalize_current() -> None:
+        nonlocal in_assistant, current_usage, current_stop_reason, final_stop_reason
+        if in_assistant:
+            if isinstance(current_usage, dict):
+                assistant_usages.append(current_usage)
+            if current_stop_reason is not None:
+                final_stop_reason = current_stop_reason
+            in_assistant = False
+            current_usage = None
+            current_stop_reason = None
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        etype = event.get("type")
+        if etype == "message_start":
+            msg = event.get("message")
+            if isinstance(msg, dict):
+                role = msg.get("role")
+                if role == "assistant":
+                    finalize_current()
+                    in_assistant = True
+                    usage = msg.get("usage")
+                    current_usage = usage if isinstance(usage, dict) else None
+                    stop_reason = msg.get("stopReason")
+                    current_stop_reason = (
+                        stop_reason if isinstance(stop_reason, str) else None
+                    )
+                elif in_assistant:
+                    finalize_current()
+        elif etype == "message_update":
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                in_assistant = True
+                current_usage = usage
+        elif etype == "message_end":
+            msg = event.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                usage = msg.get("usage")
+                if isinstance(usage, dict):
+                    current_usage = usage
+                stop_reason = msg.get("stopReason")
+                if isinstance(stop_reason, str):
+                    current_stop_reason = stop_reason
+                in_assistant = True
+                finalize_current()
+            elif in_assistant:
+                finalize_current()
+        elif etype == "auto_retry_end":
+            if event.get("success") is False:
+                auto_retry_failed = True
+        elif etype == "agent_settled":
+            saw_agent_settled = True
+            if event.get("aborted") is True:
+                agent_settled_aborted = True
+
+    finalize_current()
+
+    input_tokens = sum(_int_field(u, "input") for u in assistant_usages)
+    output_tokens = sum(_int_field(u, "output") for u in assistant_usages)
+    cache_read_tokens = sum(_int_field(u, "cacheRead") for u in assistant_usages)
+    cache_write_tokens = sum(_int_field(u, "cacheWrite") for u in assistant_usages)
+
+    first_prompt_tokens = 0
+    for usage in assistant_usages:
+        if _int_field(usage, "totalTokens") > 0:
+            first_prompt_tokens = (
+                _int_field(usage, "input")
+                + _int_field(usage, "cacheRead")
+                + _int_field(usage, "cacheWrite")
+            )
+            break
+
+    return UsageSummary(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        first_prompt_tokens=first_prompt_tokens,
+        final_stop_reason=final_stop_reason,
+        saw_agent_settled=saw_agent_settled,
+        agent_settled_aborted=agent_settled_aborted,
+        auto_retry_failed=auto_retry_failed,
+    )
+
+
+def classify_agent_outcome(
+    timed_out: bool, returncode: int, usage: UsageSummary
+) -> Optional[str]:
+    """Return 'timeout' or 'error' if agent failed; None when ready to grade."""
+    if timed_out:
+        return "timeout"
+    if returncode != 0:
+        return "error"
+    if not usage.saw_agent_settled or usage.agent_settled_aborted:
+        return "error"
+    if usage.auto_retry_failed:
+        return "error"
+    if usage.final_stop_reason in ("error", "aborted"):
+        return "error"
+    return None
+
+
+def classify_grade_outcome(timed_out: bool, returncode: int) -> str:
+    """Map grading container termination to passed, failed, or error."""
+    if timed_out:
+        return "failed"
+    if returncode == 0:
+        return "passed"
+    if returncode == 1:
+        return "failed"
+    return "error"
+
+
+def format_summary(rows: Sequence[ResultRow]) -> str:
+    """Format the Markdown summary table and excluded error note."""
+    stats_map: dict[str, dict[str, Any]] = {}
+    error_rows: list[ResultRow] = []
+
+    for row in rows:
+        bucket = stats_map.setdefault(
+            row.setup,
+            {
+                "completed_runs": 0,
+                "passed_runs": 0,
+                "timeout_runs": 0,
+                "total_duration": 0.0,
+                "total_tokens": 0,
+            },
+        )
+        if row.status in COMPLETED_STATUSES:
+            bucket["completed_runs"] += 1
+            if row.status == "passed":
+                bucket["passed_runs"] += 1
+            if row.status == "timeout":
+                bucket["timeout_runs"] += 1
+            bucket["total_duration"] += row.duration_sec
+            bucket["total_tokens"] += row.input_tokens + row.output_tokens
+        elif row.status == "error":
+            error_rows.append(row)
+
+    all_stats = [
+        SetupStats(
+            setup=setup,
+            completed_runs=data["completed_runs"],
+            passed_runs=data["passed_runs"],
+            timeout_runs=data["timeout_runs"],
+            total_duration=data["total_duration"],
+            total_tokens=data["total_tokens"],
+        )
+        for setup, data in stats_map.items()
+    ]
+
+    stock_stats = next((s for s in all_stats if s.setup == "stock-pi"), None)
+    stock_rate = stock_stats.pass_rate if stock_stats is not None else None
+
+    def sort_key(item: SetupStats) -> tuple[float, float, str]:
+        if item.pass_rate is None or item.avg_time is None:
+            return (1.0, float("inf"), item.setup)
+        return (-item.pass_rate, item.avg_time, item.setup)
+
+    sorted_stats = sorted(all_stats, key=sort_key)
+
+    lines = [
+        "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+
+    for item in sorted_stats:
+        if item.completed_runs == 0:
+            pass_rate_str = "n/a"
+            avg_time_str = "n/a"
+            avg_tokens_str = "n/a"
+            delta_str = "n/a"
+        else:
+            assert item.pass_rate is not None
+            assert item.avg_time is not None
+            assert item.avg_tokens is not None
+            pass_rate_str = f"{item.pass_rate:.1f}%"
+            avg_time_str = f"{item.avg_time:.1f}s"
+            avg_tokens_str = f"{item.avg_tokens:.0f}"
+            if item.setup == "stock-pi":
+                delta_str = "baseline"
+            elif stock_rate is None:
+                delta_str = "n/a"
+            else:
+                delta_str = f"{item.pass_rate - stock_rate:+.1f} pp"
+
+        lines.append(
+            f"| {item.setup} | {pass_rate_str} | {item.completed_runs} | "
+            f"{avg_time_str} | {item.timeout_runs} | {avg_tokens_str} | {delta_str} |"
+        )
+
+    if error_rows:
+        listed = ", ".join(
+            f"{row.setup}/{row.task}#pass{row.pass_num}" for row in error_rows
+        )
+        lines.append("")
+        lines.append(
+            f"Note: Excluded {len(error_rows)} error row(s): {listed}."
+        )
+
+    return "\n".join(lines)
+
+
+def _sanitize_name_part(value: str, max_len: int = 20) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-")
+    if not cleaned:
+        cleaned = "x"
+    return cleaned[:max_len]
+
+
+def make_container_name(
+    role: str,
+    setup: str,
+    task: str,
+    pass_num: int,
+    unique_id: Optional[str] = None,
+) -> str:
+    """Create a unique, Docker-safe pi-eval-* container name."""
+    safe_setup = _sanitize_name_part(setup)
+    safe_task = _sanitize_name_part(task)
+    uid = unique_id or uuid.uuid4().hex[:8]
+    if role == "agent":
+        return f"pi-eval-{safe_setup}-{safe_task}-p{pass_num}-{uid}"
+    return f"pi-eval-{role}-{safe_setup}-{safe_task}-p{pass_num}-{uid}"
+
+
+def _host_user_args() -> list[str]:
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        return ["--user", f"{os.getuid()}:{os.getgid()}"]
+    return []
+
+
+def _bind_mount_arg(src: Path, target: str, readonly: bool = False) -> str:
+    arg = f"type=bind,src={src.resolve()},target={target}"
+    if readonly:
+        arg += ",readonly"
+    return arg
+
+
+def build_hook_command(
+    container_name: str, setup_dir: Path, agent_dir: Path, image: str
+) -> list[str]:
+    """Build docker run argv for setup hook (without EVAL_API_KEY)."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        *_host_user_args(),
+        "-e",
+        "HOME=/pi-agent",
+        "-w",
+        "/pi-agent",
+        "--mount",
+        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True),
+        "--mount",
+        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False),
+        image,
+        "bash",
+        "/pi-setup/hooks/setup.sh",
+    ]
+
+
+def build_agent_command(
+    container_name: str,
+    workspace_dir: Path,
+    setup_dir: Path,
+    agent_dir: Path,
+    image: str,
+    model_id: str,
+    prompt_text: str,
+    thinking: Optional[str] = None,
+) -> list[str]:
+    """Build docker run argv for the agent container."""
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        *_host_user_args(),
+        "-e",
+        "HOME=/pi-agent",
+        "-e",
+        "EVAL_API_KEY",
+        "-w",
+        "/workspace",
+        "--mount",
+        _bind_mount_arg(workspace_dir, "/workspace", readonly=False),
+        "--mount",
+        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True),
+        "--mount",
+        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False),
+        image,
+        "bash",
+        "/usr/local/bin/eval-agent",
+        "--model",
+        f"eval/{model_id}",
+    ]
+    if thinking:
+        cmd.extend(["--thinking", thinking])
+    cmd.extend(["--", prompt_text])
+    return cmd
+
+
+def build_grade_command(
+    container_name: str, grade_dir: Path, image: str
+) -> list[str]:
+    """Build docker run argv for the network-isolated grading container."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--network",
+        "none",
+        *_host_user_args(),
+        "-w",
+        "/grade",
+        "--mount",
+        _bind_mount_arg(grade_dir, "/grade", readonly=True),
+        image,
+        "bash",
+        "/grade/test_hidden.sh",
+    ]
+
+
+def _format_cmd_for_display(cmd: Sequence[str], prompt_text: Optional[str] = None) -> str:
+    rendered: list[str] = []
+    for arg in cmd:
+        if prompt_text is not None and arg == prompt_text:
+            rendered.append(f"<prompt:{len(prompt_text)} chars>")
+        else:
+            rendered.append(arg)
+    return " ".join(rendered)
+
+
+def _docker_bin() -> str:
+    return shutil.which("docker") or "docker"
+
+
+def _resolve_docker_cmd(cmd: Sequence[str]) -> list[str]:
+    if cmd and cmd[0] == "docker":
+        return [_docker_bin(), *cmd[1:]]
+    return list(cmd)
+
+
+def docker_kill_container(container_name: str) -> None:
+    """Best-effort docker kill by container name."""
+    try:
+        subprocess.run(
+            [_docker_bin(), "kill", container_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def parse_list_models_output(output: str, model_id: str) -> bool:
+    """Return True if pi --list-models eval output includes eval/<model_id>."""
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "eval" and parts[1] == model_id:
+            return True
+    return False
+
+
+def run_preflight(
+    image: str,
+    base_url: str,
+    model_id: str,
+    template_path: Optional[Path],
+    api_key: str,
+) -> None:
+    """Verify Docker daemon, image, absence of running eval containers, and model."""
+    try:
+        info_proc = subprocess.run(
+            [_docker_bin(), "info"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except OSError as exc:
+        raise ConfigError(f"Docker CLI could not be executed: {exc}") from exc
+    if info_proc.returncode != 0:
+        detail = scrub_secret(info_proc.stderr.strip() or info_proc.stdout.strip(), api_key)
+        raise ConfigError(f"Docker daemon is not available: {detail}")
+
+    inspect_proc = subprocess.run(
+        [_docker_bin(), "image", "inspect", image],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if inspect_proc.returncode != 0:
+        raise ConfigError(f"Docker image not found: {image}")
+
+    ps_proc = subprocess.run(
+        [_docker_bin(), "ps", "--filter", "name=pi-eval-", "--format", "{{.Names}}"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if ps_proc.returncode != 0:
+        detail = scrub_secret(ps_proc.stderr.strip(), api_key)
+        raise ConfigError(f"Failed to list running containers: {detail}")
+    running = [
+        line.strip()
+        for line in ps_proc.stdout.splitlines()
+        if line.strip().startswith("pi-eval-")
+    ]
+    if running:
+        raise ConfigError(
+            f"Another pi-eval-* container is already running: {', '.join(running)}"
+        )
+
+    models_doc = generate_models_json(
+        base_url=base_url,
+        model_id=model_id,
+        setup_models_path=None,
+        template_path=template_path,
+    )
+    with tempfile.TemporaryDirectory(prefix="pi_eval_preflight_") as tmp_dir:
+        agent_dir = Path(tmp_dir)
+        (agent_dir / "models.json").write_text(
+            json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
+        )
+        cname = f"pi-eval-preflight-{uuid.uuid4().hex[:8]}"
+        cmd = [
+            _docker_bin(),
+            "run",
+            "--rm",
+            "--name",
+            cname,
+            *_host_user_args(),
+            "-e",
+            "HOME=/pi-agent",
+            "-e",
+            "EVAL_API_KEY",
+            "--mount",
+            _bind_mount_arg(agent_dir, "/pi-agent", readonly=False),
+            image,
+            "pi",
+            "--offline",
+            "--agent-dir",
+            "/pi-agent",
+            "--list-models",
+            "eval",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            docker_kill_container(cname)
+            raise ConfigError("Preflight model check timed out") from exc
+
+        if proc.returncode != 0 or not parse_list_models_output(proc.stdout, model_id):
+            combined = scrub_secret(
+                (proc.stdout + "\n" + proc.stderr).strip(), api_key
+            )
+            raise ConfigError(
+                f"Preflight check failed: eval/{model_id} not listed by pi --list-models eval.\n{combined}"
+            )
+
+
+class ActiveContainerTracker:
+    """Tracks the currently running container name so interrupts clean it up."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.container_name: Optional[str] = None
+        self.process: Optional[subprocess.Popen[Any]] = None
+
+    def set(
+        self, container_name: Optional[str], process: Optional[subprocess.Popen[Any]]
+    ) -> None:
+        with self._lock:
+            self.container_name = container_name
+            self.process = process
+
+    def cleanup(self) -> None:
+        with self._lock:
+            cname = self.container_name
+            proc = self.process
+        if cname:
+            docker_kill_container(cname)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def _stream_pipe_to_file(
+    pipe: Any,
+    log_path: Path,
+    secret: Optional[str],
+    collected_lines: Optional[list[str]] = None,
+) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
+        while True:
+            raw = pipe.readline()
+            if not raw:
+                break
+            if isinstance(raw, bytes):
+                text = raw.decode("utf-8", errors="replace")
+            else:
+                text = raw
+            cleaned = scrub_secret(text, secret)
+            log_file.write(cleaned)
+            log_file.flush()
+            if collected_lines is not None:
+                collected_lines.append(cleaned)
+
+
+def _run_container_streaming(
+    cmd: list[str],
+    container_name: str,
+    stdout_log: Path,
+    stderr_log: Path,
+    timeout_sec: Optional[int],
+    secret: Optional[str],
+    tracker: ActiveContainerTracker,
+    collect_stdout: bool = False,
+) -> tuple[int, bool, float, list[str]]:
+    """Run a container, stream stdout/stderr line by line, and enforce timeout."""
+    collected: list[str] = []
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        _resolve_docker_cmd(cmd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    tracker.set(container_name, proc)
+
+    t_out = threading.Thread(
+        target=_stream_pipe_to_file,
+        args=(proc.stdout, stdout_log, secret, collected if collect_stdout else None),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_stream_pipe_to_file,
+        args=(proc.stderr, stderr_log, secret, None),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        docker_kill_container(container_name)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    finally:
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        tracker.set(None, None)
+
+    duration = time.monotonic() - start
+    returncode = proc.returncode if proc.returncode is not None else -1
+    return returncode, timed_out, duration, collected
+
+
+def execute_single_run(
+    spec: RunSpec,
+    *,
+    setups_dir: Path,
+    tasks_dir: Path,
+    logs_dir: Path,
+    image: str,
+    base_url: str,
+    model_id: str,
+    thinking: Optional[str],
+    timeout_sec: int,
+    grade_timeout_sec: int,
+    template_path: Optional[Path],
+    keep_workdirs: bool,
+    api_key: str,
+    tracker: ActiveContainerTracker,
+) -> ResultRow:
+    """Execute hook (if present), agent container, and grading container for one run."""
+    setup_dir = setups_dir / spec.setup
+    task_dir = tasks_dir / spec.task
+    prompt_text = validate_task(task_dir)
+
+    setup_models_path = setup_dir / "models.json"
+    models_doc = generate_models_json(
+        base_url=base_url,
+        model_id=model_id,
+        setup_models_path=setup_models_path if setup_models_path.exists() else None,
+        template_path=template_path,
+    )
+
+    setup_logs_dir = logs_dir / spec.setup
+    setup_logs_dir.mkdir(parents=True, exist_ok=True)
+    stdout_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.log"
+    stderr_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.stderr.log"
+    grade_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.grade.log"
+
+    temp_prefix = f"pi_eval_{_sanitize_name_part(spec.setup)}_{_sanitize_name_part(spec.task)}_p{spec.pass_num}_"
+    temp_root = Path(tempfile.mkdtemp(prefix=temp_prefix))
+    try:
+        workspace_dir = temp_root / "workspace"
+        agent_dir = temp_root / "pi-agent"
+        grade_dir = temp_root / "grade"
+
+        shutil.copytree(task_dir / "repo", workspace_dir)
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / "models.json").write_text(
+            json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
+        )
+
+        hook_script = setup_dir / "hooks" / "setup.sh"
+        if hook_script.is_file():
+            hook_name = make_container_name("hook", spec.setup, spec.task, spec.pass_num)
+            hook_cmd = build_hook_command(hook_name, setup_dir, agent_dir, image)
+            hook_out_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.log"
+            hook_err_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.stderr.log"
+            hook_rc, _, hook_dur, _ = _run_container_streaming(
+                hook_cmd,
+                hook_name,
+                hook_out_log,
+                hook_err_log,
+                timeout_sec=None,
+                secret=api_key,
+                tracker=tracker,
+                collect_stdout=False,
+            )
+            if hook_rc != 0:
+                stdout_log.write_text("", encoding="utf-8")
+                stderr_log.write_text(
+                    f"Setup hook failed with exit code {hook_rc}; see {hook_err_log.name}\n",
+                    encoding="utf-8",
+                )
+                return ResultRow(
+                    setup=spec.setup,
+                    task=spec.task,
+                    pass_num=spec.pass_num,
+                    passed=False,
+                    duration_sec=hook_dur,
+                    input_tokens=0,
+                    output_tokens=0,
+                    status="error",
+                )
+
+        agent_name = make_container_name("agent", spec.setup, spec.task, spec.pass_num)
+        agent_cmd = build_agent_command(
+            agent_name,
+            workspace_dir,
+            setup_dir,
+            agent_dir,
+            image,
+            model_id,
+            prompt_text,
+            thinking=thinking,
+        )
+        agent_rc, agent_timed_out, duration_sec, stdout_lines = _run_container_streaming(
+            agent_cmd,
+            agent_name,
+            stdout_log,
+            stderr_log,
+            timeout_sec=timeout_sec,
+            secret=api_key,
+            tracker=tracker,
+            collect_stdout=True,
+        )
+
+        usage = parse_jsonl_events(stdout_lines)
+        agent_failure_status = classify_agent_outcome(
+            agent_timed_out, agent_rc, usage
+        )
+        if agent_failure_status is not None:
+            return ResultRow(
+                setup=spec.setup,
+                task=spec.task,
+                pass_num=spec.pass_num,
+                passed=False,
+                duration_sec=duration_sec,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                status=agent_failure_status,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                first_prompt_tokens=usage.first_prompt_tokens,
+            )
+
+        grade_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(workspace_dir, grade_dir / "repo")
+        shutil.copytree(task_dir / "tests", grade_dir / "tests")
+        shutil.copy2(task_dir / "test_hidden.sh", grade_dir / "test_hidden.sh")
+
+        grade_name = make_container_name("grade", spec.setup, spec.task, spec.pass_num)
+        grade_cmd = build_grade_command(grade_name, grade_dir, image)
+        grade_err_tmp = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.grade.stderr.tmp"
+        grade_rc, grade_timed_out, _, _ = _run_container_streaming(
+            grade_cmd,
+            grade_name,
+            grade_log,
+            grade_err_tmp,
+            timeout_sec=grade_timeout_sec,
+            secret=api_key,
+            tracker=tracker,
+            collect_stdout=False,
+        )
+        if grade_err_tmp.exists():
+            err_text = grade_err_tmp.read_text(encoding="utf-8", errors="replace")
+            if err_text:
+                with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
+                    gf.write(err_text)
+            grade_err_tmp.unlink(missing_ok=True)
+
+        if grade_timed_out:
+            with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
+                gf.write(f"\n[eval_runner] Grading timed out after {grade_timeout_sec}s\n")
+
+        final_status = classify_grade_outcome(grade_timed_out, grade_rc)
+        return ResultRow(
+            setup=spec.setup,
+            task=spec.task,
+            pass_num=spec.pass_num,
+            passed=(final_status == "passed"),
+            duration_sec=duration_sec,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            status=final_status,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_write_tokens=usage.cache_write_tokens,
+            first_prompt_tokens=usage.first_prompt_tokens,
+        )
+    finally:
+        if keep_workdirs:
+            print(f"Kept workdir: {temp_root}")
+        else:
+            shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def run_dry_run(
+    *,
+    plan: list[RunSpec],
+    completed_keys: set[tuple[str, str, int]],
+    setups_dir: Path,
+    tasks_dir: Path,
+    image: str,
+    base_url: str,
+    model_id: str,
+    thinking: Optional[str],
+    timeout_sec: int,
+    grade_timeout_sec: int,
+    template_path: Optional[Path],
+    api_key: Optional[str],
+) -> None:
+    """Validate configuration and print the execution plan without running Docker."""
+    if template_path is not None:
+        load_models_template(template_path, base_url, model_id)
+    for setup in dict.fromkeys(spec.setup for spec in plan):
+        validate_setup(setups_dir / setup)
+    prompts: dict[str, str] = {}
+    for task in dict.fromkeys(spec.task for spec in plan):
+        prompts[task] = validate_task(tasks_dir / task)
+
+    pending = [
+        spec for spec in plan if (spec.setup, spec.task, spec.pass_num) not in completed_keys
+    ]
+    skipped = len(plan) - len(pending)
+
+    print(
+        scrub_secret(
+            f"Dry run: model=eval/{model_id}, base_url={base_url}, image={image}, "
+            f"timeout={timeout_sec}s, grade_timeout={grade_timeout_sec}s",
+            api_key,
+        )
+    )
+    print(f"Planned runs: {len(plan)} total ({skipped} already completed, {len(pending)} to run)")
+
+    for spec in plan:
+        key = (spec.setup, spec.task, spec.pass_num)
+        if key in completed_keys:
+            print(f"[SKIP] {spec.setup} / {spec.task} / pass {spec.pass_num}")
+            continue
+        print(f"[RUN]  {spec.setup} / {spec.task} / pass {spec.pass_num}")
+        setup_dir = setups_dir / spec.setup
+        if (setup_dir / "hooks" / "setup.sh").is_file():
+            hook_cmd = build_hook_command(
+                make_container_name("hook", spec.setup, spec.task, spec.pass_num, "dryrun"),
+                setup_dir,
+                Path("<fresh-agent-dir>"),
+                image,
+            )
+            print(f"  hook:  {scrub_secret(_format_cmd_for_display(hook_cmd), api_key)}")
+        agent_cmd = build_agent_command(
+            make_container_name("agent", spec.setup, spec.task, spec.pass_num, "dryrun"),
+            Path("<workspace-copy>"),
+            setup_dir,
+            Path("<fresh-agent-dir>"),
+            image,
+            model_id,
+            prompts[spec.task],
+            thinking=thinking,
+        )
+        print(
+            f"  agent: {scrub_secret(_format_cmd_for_display(agent_cmd, prompts[spec.task]), api_key)}"
+        )
+        grade_cmd = build_grade_command(
+            make_container_name("grade", spec.setup, spec.task, spec.pass_num, "dryrun"),
+            Path("<grade-staging>"),
+            image,
+        )
+        print(f"  grade: {scrub_secret(_format_cmd_for_display(grade_cmd), api_key)}")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Benchmark custom pi setups against stock-pi inside isolated Docker containers."
+    )
+    parser.add_argument(
+        "--passes",
+        type=int,
+        default=DEFAULT_PASSES,
+        help=f"Number of passes per task (default: {DEFAULT_PASSES})",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        help=f"Agent container timeout in seconds (default: {DEFAULT_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--setups-dir",
+        type=Path,
+        default=DEFAULT_SETUPS_DIR,
+        help=f"Directory containing setup subdirectories (default: {DEFAULT_SETUPS_DIR})",
+    )
+    parser.add_argument(
+        "--tasks-dir",
+        type=Path,
+        default=DEFAULT_TASKS_DIR,
+        help=f"Directory containing task subdirectories (default: {DEFAULT_TASKS_DIR})",
+    )
+    parser.add_argument(
+        "--results",
+        type=Path,
+        default=DEFAULT_RESULTS_PATH,
+        help=f"CSV results path (default: {DEFAULT_RESULTS_PATH})",
+    )
+    parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="Print the summary table from existing results CSV and exit",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate setups, tasks, and plan without calling Docker or a model",
+    )
+    parser.add_argument(
+        "--setups",
+        default="all",
+        help="Comma-separated setup names or 'all' (default: all)",
+    )
+    parser.add_argument(
+        "--tasks",
+        default="all",
+        help="Comma-separated task names or 'all' (default: all)",
+    )
+    parser.add_argument(
+        "--image",
+        default=DEFAULT_IMAGE,
+        help=f"Docker image name (default: {DEFAULT_IMAGE})",
+    )
+    parser.add_argument(
+        "--grade-timeout",
+        type=int,
+        default=DEFAULT_GRADE_TIMEOUT,
+        help=f"Grading container timeout in seconds (default: {DEFAULT_GRADE_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=THINKING_LEVELS,
+        default=None,
+        help="Optional thinking level passed to pi via --thinking",
+    )
+    parser.add_argument(
+        "--models-template",
+        type=Path,
+        default=None,
+        help="Optional models.json template with {{EVAL_BASE_URL}}, {{EVAL_MODEL}}, {{EVAL_API_KEY}}",
+    )
+    parser.add_argument(
+        "--keep-workdirs",
+        action="store_true",
+        help="Keep per-run temporary workspace and agent directories for debugging",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entry point."""
+    parser = build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    api_key = os.environ.get("EVAL_API_KEY", "").strip()
+    base_url = os.environ.get("EVAL_BASE_URL", "").strip() or DEFAULT_BASE_URL
+    model_id = os.environ.get("EVAL_MODEL", "").strip() or DEFAULT_MODEL
+
+    try:
+        if args.passes < 1:
+            raise ConfigError("--passes must be at least 1")
+        if args.timeout < 1:
+            raise ConfigError("--timeout must be at least 1")
+        if args.grade_timeout < 1:
+            raise ConfigError("--grade-timeout must be at least 1")
+
+        existing_rows, completed_keys, had_torn_last_line = _read_results_with_status(
+            args.results
+        )
+
+        if args.summary_only:
+            if not existing_rows:
+                print(f"No results found in {args.results}.")
+                return 0
+            print(format_summary(existing_rows))
+            return 0
+
+        setup_filter = parse_filter_arg(args.setups)
+        task_filter = parse_filter_arg(args.tasks)
+        setups = discover_setups(args.setups_dir, setup_filter)
+        tasks = discover_tasks(args.tasks_dir, task_filter)
+        plan = build_plan(setups, tasks, args.passes)
+
+        if args.dry_run:
+            run_dry_run(
+                plan=plan,
+                completed_keys=completed_keys,
+                setups_dir=args.setups_dir,
+                tasks_dir=args.tasks_dir,
+                image=args.image,
+                base_url=base_url,
+                model_id=model_id,
+                thinking=args.thinking,
+                timeout_sec=args.timeout,
+                grade_timeout_sec=args.grade_timeout,
+                template_path=args.models_template,
+                api_key=api_key or None,
+            )
+            return 0
+
+        if not api_key:
+            raise ConfigError(
+                "EVAL_API_KEY environment variable is required unless --summary-only or --dry-run is set."
+            )
+
+        if args.models_template is not None:
+            load_models_template(args.models_template, base_url, model_id)
+        for setup in setups:
+            validate_setup(args.setups_dir / setup)
+        for task in tasks:
+            validate_task(args.tasks_dir / task)
+
+        pending = [
+            spec
+            for spec in plan
+            if (spec.setup, spec.task, spec.pass_num) not in completed_keys
+        ]
+        if not pending:
+            print("All planned runs are already completed.")
+            if existing_rows:
+                print(format_summary(existing_rows))
+            return 0
+
+        run_preflight(
+            image=args.image,
+            base_url=base_url,
+            model_id=model_id,
+            template_path=args.models_template,
+            api_key=api_key,
+        )
+
+        if had_torn_last_line:
+            rewrite_clean_results(args.results, existing_rows)
+
+        tracker = ActiveContainerTracker()
+        prev_sigterm = None
+        if hasattr(signal, "SIGTERM"):
+            def _sigterm_handler(_signum: int, _frame: Any) -> None:
+                raise KeyboardInterrupt()
+            prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
+
+        had_error = False
+        try:
+            for spec in pending:
+                print(
+                    f"Running {spec.setup} / {spec.task} / pass {spec.pass_num}...",
+                    flush=True,
+                )
+                row = execute_single_run(
+                    spec,
+                    setups_dir=args.setups_dir,
+                    tasks_dir=args.tasks_dir,
+                    logs_dir=DEFAULT_LOGS_DIR,
+                    image=args.image,
+                    base_url=base_url,
+                    model_id=model_id,
+                    thinking=args.thinking,
+                    timeout_sec=args.timeout,
+                    grade_timeout_sec=args.grade_timeout,
+                    template_path=args.models_template,
+                    keep_workdirs=args.keep_workdirs,
+                    api_key=api_key,
+                    tracker=tracker,
+                )
+                append_result_row(args.results, row, secret=api_key)
+                existing_rows.append(row)
+                if row.status == "error":
+                    had_error = True
+                print(
+                    f"  -> {row.status} ({row.duration_sec:.1f}s, "
+                    f"in={row.input_tokens}, out={row.output_tokens})",
+                    flush=True,
+                )
+        except KeyboardInterrupt:
+            tracker.cleanup()
+            print("\nInterrupted; cleaned up active container.", file=sys.stderr)
+            return 130
+        except BaseException:
+            tracker.cleanup()
+            raise
+        finally:
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+        print()
+        print(format_summary(existing_rows))
+        return 1 if had_error else 0
+
+    except ConfigError as exc:
+        print(f"Configuration error: {scrub_secret(str(exc), api_key or None)}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
