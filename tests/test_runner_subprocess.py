@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -767,35 +768,49 @@ class RunnerSubprocessTests(unittest.TestCase):
                 }) + "\n",
             ]
 
+            killed = threading.Event()
+            kill_threads: list[threading.Thread] = []
+
             class _BudgetFakeProc:
                 def __init__(self) -> None:
                     self.stdout = mock.MagicMock()
                     self._lines = list(stream_lines)
                     self.stderr = mock.MagicMock()
                     self.stderr.readline.return_value = b""
-                    self.returncode = -9
+                    self.returncode: int | None = None
 
                 def wait(self, timeout: float | None = None) -> int:
+                    if not killed.wait(timeout=timeout):
+                        raise subprocess.TimeoutExpired(["docker"], timeout or 0)
+                    self.returncode = -9
                     return -9
 
                 def kill(self) -> None:
-                    pass
+                    killed.set()
+                    self.returncode = -9
 
-                def poll(self) -> int:
-                    return -9
+                def poll(self) -> int | None:
+                    return self.returncode
 
             def _fake_readline() -> bytes:
                 if proc._lines:
                     return proc._lines.pop(0).encode("utf-8")
+                # Stay open until the container is killed, matching a live run.
+                killed.wait(timeout=5.0)
                 return b""
+
+            def _fake_kill(container_name: str) -> None:
+                kill_threads.append(threading.current_thread())
+                killed.set()
 
             proc = _BudgetFakeProc()
             proc.stdout.readline.side_effect = _fake_readline
 
+            threads_before = set(threading.enumerate())
             tracker = eval_runner.ActiveContainerTracker()
             with (
                 mock.patch("eval_runner.subprocess.Popen", return_value=proc),
-                mock.patch("eval_runner.docker_kill_container") as mock_kill,
+                mock.patch("eval_runner.docker_kill_container", side_effect=_fake_kill) as mock_kill,
             ):
                 row = eval_runner.execute_single_run(
                     eval_runner.RunSpec("stock-pi", "sample_bugfix", 1),
@@ -814,7 +829,13 @@ class RunnerSubprocessTests(unittest.TestCase):
                     tracker=tracker,
                     max_tokens=500,
                 )
+            lingering = [
+                t for t in threading.enumerate()
+                if t not in threads_before and t.is_alive()
+            ]
+            self.assertEqual(lingering, [])
             mock_kill.assert_called_once()
+            self.assertEqual(kill_threads, [threading.main_thread()])
             self.assertEqual(row.status, "budget")
             self.assertFalse(row.passed)
             self.assertEqual(row.input_tokens, 420)

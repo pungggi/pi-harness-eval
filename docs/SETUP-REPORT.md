@@ -68,6 +68,9 @@ seconds).
   `host.docker.internal` forwards to host loopback.
 - **Single request**: If a setup fails before sending a chat completion request
   or exceeds the 60-second probe limit, the report exits with code `2`.
+- **Request framing**: The capture server reads the `Content-Length` of the
+  request; a chunked request body would arrive empty and show as 0 tools (`pi`
+  sends `Content-Length`).
 
 ## Evaluation of HarnessTax
 

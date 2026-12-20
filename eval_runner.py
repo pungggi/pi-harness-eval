@@ -29,6 +29,7 @@ DEFAULT_TIMEOUT = 600
 DEFAULT_GRADE_TIMEOUT = 120
 DEFAULT_REPORT_TIMEOUT = 60
 DEFAULT_MAX_TOKENS = 0
+STREAM_POLL_INTERVAL_SEC = 0.05
 DEFAULT_SETUPS_DIR = Path("setups")
 DEFAULT_TASKS_DIR = Path("tasks")
 DEFAULT_RESULTS_PATH = Path("results.csv")
@@ -37,7 +38,8 @@ DEFAULT_LOGS_DIR = Path("logs")
 TASK_AGENT_SETTINGS_FILENAME = "agent-settings.json"
 TASK_REQUIREMENTS_FILENAME = "requirements.json"
 KNOWN_TASK_REQUIREMENT_KEYS = frozenset({"min_compactions"})
-EVAL_MODEL_PLACEHOLDER = "eval/{{EVAL_MODEL}}"
+EVAL_MODEL_TOKEN = "{{EVAL_MODEL}}"
+EVAL_MODEL_PLACEHOLDER = f"eval/{EVAL_MODEL_TOKEN}"
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -389,18 +391,25 @@ def _load_plain_json_object(path: Path, label: str) -> dict[str, Any]:
     return data
 
 
-def _validate_placeholder_usage(value: Any, label: str) -> None:
-    if isinstance(value, str):
-        if EVAL_MODEL_PLACEHOLDER in value:
-            raise ConfigError(
-                f"Invalid {label}: placeholder {EVAL_MODEL_PLACEHOLDER!r} is allowed only as an object key"
-            )
+def _validate_placeholder_usage(value: Any, label: str, path: str = "$") -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ConfigError(f"Invalid {label}: key at {path} must be a string")
+            if EVAL_MODEL_TOKEN in key and key != EVAL_MODEL_PLACEHOLDER:
+                raise ConfigError(
+                    f"Invalid {label}: key {key!r} at {path} must not contain "
+                    f"{EVAL_MODEL_TOKEN} unless it is {EVAL_MODEL_PLACEHOLDER!r}"
+                )
+            _validate_placeholder_usage(item, label, f"{path}.{key}")
     elif isinstance(value, list):
-        for item in value:
-            _validate_placeholder_usage(item, label)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _validate_placeholder_usage(item, label)
+        for idx, item in enumerate(value):
+            _validate_placeholder_usage(item, label, f"{path}[{idx}]")
+    elif isinstance(value, str):
+        if EVAL_MODEL_TOKEN in value:
+            raise ConfigError(
+                f"Invalid {label}: value at {path} must not contain {EVAL_MODEL_TOKEN}"
+            )
 
 
 def _replace_model_key_placeholder(value: Any, model_id: str) -> Any:
@@ -1617,6 +1626,16 @@ def _stream_pipe_to_file(
                 on_line(cleaned)
 
 
+def _kill_and_wait_container(container_name: str, proc: subprocess.Popen[Any]) -> None:
+    """Kill a running container by name and wait for its client process to exit."""
+    docker_kill_container(container_name)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def _run_container_streaming(
     cmd: list[str],
     container_name: str,
@@ -1632,22 +1651,26 @@ def _run_container_streaming(
     """Run a container, stream stdout/stderr line by line, and enforce timeout/budget."""
     collected: list[str] = []
     budget_callback = None
+    budget_event: Optional[threading.Event] = None
     if max_tokens > 0:
         accumulator = EventStreamAccumulator()
         triggered = False
         event = budget_exceeded if budget_exceeded is not None else threading.Event()
+        budget_event = event
 
         def _check_budget(line: str) -> None:
             nonlocal triggered
             accumulator.feed_line(line)
             if not triggered and accumulator.running_total_tokens() > max_tokens:
                 triggered = True
+                # Only signal here; the main thread runs docker kill so the
+                # reader thread never blocks on Docker beyond the join timeout.
                 event.set()
-                docker_kill_container(container_name)
 
         budget_callback = _check_budget
 
     start = time.monotonic()
+    deadline = (start + timeout_sec) if timeout_sec is not None else None
     proc = subprocess.Popen(
         _resolve_docker_cmd(cmd),
         stdin=subprocess.DEVNULL,
@@ -1678,15 +1701,24 @@ def _run_container_streaming(
 
     timed_out = False
     try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        docker_kill_container(container_name)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+        while True:
+            if budget_event is not None and budget_event.is_set():
+                _kill_and_wait_container(container_name, proc)
+                break
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    _kill_and_wait_container(container_name, proc)
+                    break
+                wait_slice = min(STREAM_POLL_INTERVAL_SEC, remaining)
+            else:
+                wait_slice = STREAM_POLL_INTERVAL_SEC
+            try:
+                proc.wait(timeout=wait_slice)
+                break
+            except subprocess.TimeoutExpired:
+                continue
     finally:
         t_out.join(timeout=5)
         t_err.join(timeout=5)
