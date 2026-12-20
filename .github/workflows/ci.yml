@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.11"
+          - os: ubuntu-24.04
+            python-version: "3.12"
+          - os: ubuntu-24.04
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.14"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: Compile check
+        run: python -m compileall -q .
+      - name: Summary only on fresh clone
+        run: python eval_runner.py --summary-only
+      - name: Dry run validation
+        run: python eval_runner.py --dry-run
+      - name: Task checks (local)
+        run: python scripts/check_tasks.py --mode local
+
+  docker:
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Check LF line endings
+        run: |
+          bad_eol="$(git ls-files --eol | grep -E 'w/crlf|i/crlf' || true)"
+          if [ -n "$bad_eol" ]; then
+            echo "CRLF line endings detected:"
+            echo "$bad_eol"
+            exit 1
+          fi
+      - name: Shellcheck shell scripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          mapfile -t sh_files < <(git ls-files '*.sh')
+          shellcheck "${sh_files[@]}"
+      - name: Build runner image
+        run: docker build -t pi-eval-runner .
+      - name: Verify pi CLI flags and version (DoD 1)
+        run: |
+          help_out="$(docker run --rm pi-eval-runner pi --help)"
+          for flag in "-p" "--mode" "--agent-dir" "--model" "--thinking" "--no-session" "--offline"; do
+            grep -q -- "$flag" <<< "$help_out" || { echo "Missing flag in pi --help: $flag"; exit 1; }
+          done
+          pi_ver="$(docker run --rm pi-eval-runner pi --version | tr -d '\r\n')"
+          test "$pi_ver" = "1.10.0"
+      - name: Verify image excludes tasks, solutions, setups, tests, logs, and results
+        run: |
+          leaked="$(docker run --rm pi-eval-runner sh -c 'ls -d /workspace/tasks /workspace/solutions /workspace/setups /workspace/tests /workspace/results.csv /workspace/logs 2>/dev/null || true')"
+          if [ -n "$leaked" ]; then
+            echo "Unexpected files found inside image: $leaked"
+            exit 1
+          fi
+      - name: Task checks in Docker (DoD 2)
+        run: python3 scripts/check_tasks.py --mode docker --image pi-eval-runner
+      - name: Build stub image and run Docker integration tests
+        run: |
+          docker build --build-arg BASE_IMAGE=pi-eval-runner -t pi-eval-stub tests/stub
+          RUN_DOCKER_TESTS=1 python3 -m unittest tests/test_docker_integration.py -v

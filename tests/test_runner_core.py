@@ -1,0 +1,522 @@
+"""Unit tests for eval_runner pure-Python logic."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import eval_runner
+
+
+class PlanAndDiscoveryTests(unittest.TestCase):
+    def test_discover_setups_stock_pi_first_then_alphabetical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            setups_dir = Path(tmp)
+            for name in ("zeta", "alpha", "stock-pi", ".hidden"):
+                (setups_dir / name).mkdir()
+            (setups_dir / "not_a_dir.txt").write_text("x", encoding="utf-8")
+
+            self.assertEqual(
+                eval_runner.discover_setups(setups_dir),
+                ["stock-pi", "alpha", "zeta"],
+            )
+            self.assertEqual(
+                eval_runner.discover_setups(setups_dir, ["zeta", "stock-pi", "zeta"]),
+                ["stock-pi", "zeta"],
+            )
+
+    def test_discover_setups_rejects_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            setups_dir = Path(tmp)
+            (setups_dir / "stock-pi").mkdir()
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.discover_setups(setups_dir, ["missing"])
+
+    def test_build_plan_order(self) -> None:
+        plan = eval_runner.build_plan(["stock-pi", "alpha"], ["task_01", "task_02"], 2)
+        expected = [
+            eval_runner.RunSpec("stock-pi", "task_01", 1),
+            eval_runner.RunSpec("stock-pi", "task_01", 2),
+            eval_runner.RunSpec("stock-pi", "task_02", 1),
+            eval_runner.RunSpec("stock-pi", "task_02", 2),
+            eval_runner.RunSpec("alpha", "task_01", 1),
+            eval_runner.RunSpec("alpha", "task_01", 2),
+            eval_runner.RunSpec("alpha", "task_02", 1),
+            eval_runner.RunSpec("alpha", "task_02", 2),
+        ]
+        self.assertEqual(plan, expected)
+
+
+class TaskValidationTests(unittest.TestCase):
+    def _make_valid_task(self, root: Path) -> Path:
+        task_dir = root / "task_01"
+        (task_dir / "repo").mkdir(parents=True)
+        (task_dir / "tests").mkdir(parents=True)
+        (task_dir / "prompt.txt").write_bytes(b"Fix the bug.\n")
+        (task_dir / "test_hidden.sh").write_bytes(b"#!/usr/bin/env bash\nexit 0\n")
+        return task_dir
+
+    def test_valid_task_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = self._make_valid_task(Path(tmp))
+            self.assertEqual(eval_runner.validate_task(task_dir), "Fix the bug.\n")
+
+    def test_rejects_at_prefix_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = self._make_valid_task(Path(tmp))
+            (task_dir / "prompt.txt").write_bytes(b"@secret.txt\n")
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.validate_task(task_dir)
+
+    def test_rejects_bom_and_crlf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = self._make_valid_task(Path(tmp))
+            (task_dir / "prompt.txt").write_bytes(b"\xef\xbb\xbfHello\n")
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.validate_task(task_dir)
+
+            (task_dir / "prompt.txt").write_bytes(b"Hello\r\n")
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.validate_task(task_dir)
+
+            (task_dir / "prompt.txt").write_bytes(b"Hello\n")
+            (task_dir / "test_hidden.sh").write_bytes(b"#!/usr/bin/env bash\r\nexit 0\r\n")
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.validate_task(task_dir)
+
+
+class CsvAndResumeTests(unittest.TestCase):
+    def test_csv_append_writes_header_once_and_fsyncs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            r1 = eval_runner.ResultRow(
+                "stock-pi", "task_01", 1, True, 12.34, 100, 20, "passed", 50, 10, 160
+            )
+            r2 = eval_runner.ResultRow(
+                "custom", "task_01", 1, False, 5.0, 40, 5, "failed", 0, 0, 40
+            )
+
+            with mock.patch("eval_runner.os.fsync") as mock_fsync:
+                eval_runner.append_result_row(csv_path, r1, secret="super-secret")
+                eval_runner.append_result_row(csv_path, r2, secret="super-secret")
+                self.assertEqual(mock_fsync.call_count, 2)
+
+            lines = csv_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(lines[0].split(","), eval_runner.CSV_COLUMNS)
+            self.assertEqual(
+                lines[1],
+                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160,,,,",
+            )
+            self.assertEqual(
+                lines[2],
+                "custom,task_01,1,false,5.0,40,5,failed,0,0,40,,,,",
+            )
+
+    def test_csv_supports_11_and_13_column_legacy_rows_and_15_column_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            content = "\n".join(
+                [
+                    ",".join(eval_runner.CSV_COLUMNS_13),
+                    "s1,t1,1,true,1.0,10,5,passed,2,1,13",
+                    "s2,t1,1,true,2.0,20,5,passed,0,0,20,0.0010000000,0.0020000000",
+                ]
+            )
+            csv_path.write_text(content + "\n", encoding="utf-8")
+            rows, completed = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows), 2)
+            self.assertIsNone(rows[0].cost_input_usd)
+            self.assertEqual(rows[0].model, "")
+            self.assertAlmostEqual(rows[1].cost_input_usd or 0.0, 0.001)
+            self.assertAlmostEqual(rows[1].cost_output_usd or 0.0, 0.002)
+            self.assertEqual(rows[1].pi_version, "")
+            self.assertIn(("s2", "t1", 1), completed)
+
+            r15 = eval_runner.ResultRow(
+                "s3",
+                "t1",
+                1,
+                True,
+                3.0,
+                1000,
+                500,
+                "passed",
+                200,
+                100,
+                1300,
+                0.00025,
+                0.0005,
+                "deepseek-v4.1-flash",
+                "1.10.0",
+            )
+            eval_runner.append_result_row(csv_path, r15)
+            rows2, _ = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows2), 3)
+            self.assertEqual(rows2[2].model, "deepseek-v4.1-flash")
+            self.assertEqual(rows2[2].pi_version, "1.10.0")
+            self.assertAlmostEqual(rows2[2].cost_input_usd or 0.0, 0.00025)
+
+    def test_resume_keys_completed_vs_error_duplicates_legacy_and_torn_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            content = "\n".join(
+                [
+                    ",".join(eval_runner.LEGACY_CSV_COLUMNS),
+                    "stock-pi,task_01,1,true,10.0,100,20,passed",
+                    "stock-pi,task_01,2,false,3.0,0,0,error",
+                    "stock-pi,task_01,1,true,10.0,100,20,passed",
+                    "custom,task_01,1,false,300.0,50,10,timeout",
+                    "custom,task_02,1,false,1.2,10,2,failed",
+                    "broken,task_03,1,tr",
+                ]
+            )
+            csv_path.write_bytes(content.encode("utf-8"))
+
+            rows, completed = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(rows[0].cache_read_tokens, 0)
+            self.assertEqual(rows[0].first_prompt_tokens, 0)
+            self.assertIn(("stock-pi", "task_01", 1), completed)
+            self.assertNotIn(("stock-pi", "task_01", 2), completed)
+            self.assertIn(("custom", "task_01", 1), completed)
+            self.assertIn(("custom", "task_02", 1), completed)
+
+            # Cleaning torn line allows subsequent appends without corrupting CSV
+            eval_runner.rewrite_clean_results(csv_path, rows)
+            eval_runner.append_result_row(
+                csv_path,
+                eval_runner.ResultRow("stock-pi", "task_01", 2, True, 8.0, 90, 10, "passed", 5, 0, 95),
+            )
+            reloaded, completed2 = eval_runner.load_results(csv_path)
+            self.assertEqual(len(reloaded), 6)
+            self.assertIn(("stock-pi", "task_01", 2), completed2)
+
+    def test_malformed_middle_line_raises_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            csv_path.write_text(
+                ",".join(eval_runner.CSV_COLUMNS)
+                + "\nbroken,row\nstock-pi,task_01,1,true,1.0,1,1,passed,0,0,1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.load_results(csv_path)
+
+
+class SummaryTableTests(unittest.TestCase):
+    def test_summary_maths_sorting_baseline_and_error_note(self) -> None:
+        rows = [
+            eval_runner.ResultRow("stock-pi", "t1", 1, True, 10.0, 100, 50, "passed"),
+            eval_runner.ResultRow("stock-pi", "t1", 2, False, 20.0, 200, 100, "failed"),
+            eval_runner.ResultRow("stock-pi", "t1", 3, False, 300.0, 50, 0, "timeout"),
+            eval_runner.ResultRow("fast-setup", "t1", 1, True, 5.0, 80, 20, "passed"),
+            eval_runner.ResultRow("fast-setup", "t1", 2, True, 7.0, 120, 30, "passed"),
+            eval_runner.ResultRow("tie-b", "t1", 1, True, 8.0, 10, 10, "passed"),
+            eval_runner.ResultRow("tie-a", "t1", 1, True, 8.0, 10, 10, "passed"),
+            eval_runner.ResultRow("fast-setup", "t1", 3, False, 1.0, 0, 0, "error"),
+        ]
+        table = eval_runner.format_summary(rows)
+        lines = table.splitlines()
+        self.assertEqual(
+            lines[0],
+            "| Setup | Pass Rate | Runs | Avg Time | Timeouts | Avg Tokens | Delta vs. stock-pi | Cost per Solve |",
+        )
+        # fast-setup (100%, 6.0s), tie-a (100%, 8.0s), tie-b (100%, 8.0s), stock-pi (33.3%, 110.0s)
+        self.assertIn("| fast-setup | 100.0% | 2 | 6.0s | 0 | 125 | +66.7 pp | n/a |", lines[2])
+        self.assertIn("| tie-a | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[3])
+        self.assertIn("| tie-b | 100.0% | 1 | 8.0s | 0 | 20 | +66.7 pp | n/a |", lines[4])
+        self.assertIn("| stock-pi | 33.3% | 3 | 110.0s | 1 | 167 | baseline | n/a |", lines[5])
+        self.assertIn("Excluded 1 error row(s): fast-setup/t1#pass3.", table)
+
+    def test_summary_without_stock_pi_shows_na(self) -> None:
+        rows = [
+            eval_runner.ResultRow("custom", "t1", 1, True, 4.0, 50, 10, "passed"),
+        ]
+        table = eval_runner.format_summary(rows)
+        self.assertIn("| custom | 100.0% | 1 | 4.0s | 0 | 60 | n/a | n/a |", table)
+
+    def test_summary_cost_per_solve_and_na_rules(self) -> None:
+        rows = [
+            # stock-pi: 1 passed + 1 failed + 1 timeout => total cost 0.0300 / 1 solve = $0.0300
+            eval_runner.ResultRow("stock-pi", "t1", 1, True, 10.0, 100, 50, "passed", 0, 0, 100, 0.005, 0.005),
+            eval_runner.ResultRow("stock-pi", "t1", 2, False, 10.0, 100, 50, "failed", 0, 0, 100, 0.005, 0.005),
+            eval_runner.ResultRow("stock-pi", "t1", 3, False, 300.0, 100, 0, "timeout", 0, 0, 100, 0.010, 0.0),
+            # mixed-missing: one completed row has empty cost => n/a
+            eval_runner.ResultRow("mixed-missing", "t1", 1, True, 5.0, 50, 10, "passed", 0, 0, 50, 0.01, 0.01),
+            eval_runner.ResultRow("mixed-missing", "t1", 2, False, 5.0, 50, 10, "failed", 0, 0, 50, None, None),
+            # zero-solves: all failed with known costs => n/a
+            eval_runner.ResultRow("zero-solves", "t1", 1, False, 5.0, 50, 10, "failed", 0, 0, 50, 0.01, 0.01),
+        ]
+        table = eval_runner.format_summary(rows)
+        self.assertIn("| mixed-missing | 50.0% | 2 | 5.0s | 0 | 60 | +16.7 pp | n/a |", table)
+        self.assertIn("| stock-pi | 33.3% | 3 | 106.7s | 1 | 133 | baseline | $0.0300 |", table)
+        self.assertIn("| zero-solves | 0.0% | 1 | 5.0s | 0 | 60 | -33.3 pp | n/a |", table)
+
+
+class JsonlUsageAndStatusTests(unittest.TestCase):
+    def test_multi_turn_partials_retries_and_stderr_noise(self) -> None:
+        events = [
+            {"type": "session", "version": 3, "id": "s1"},
+            {"type": "agent_start"},
+            {"type": "message_start", "message": {"role": "system", "content": ""}},
+            {"type": "message_end", "message": {"role": "system", "content": ""}},
+            {"type": "message_start", "message": {"role": "user", "content": "hi"}},
+            {"type": "message_end", "message": {"role": "user", "content": "hi"}},
+            # Attempt 1 fails with 0 tokens and retries
+            {
+                "type": "message_start",
+                "message": {"role": "assistant", "stopReason": "error"},
+            },
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0},
+                },
+            },
+            {"type": "auto_retry_start", "attempt": 1},
+            {"type": "auto_retry_end", "success": True, "attempt": 1},
+            # Turn 1 assistant succeeds with partials then message_end
+            {"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}},
+            {
+                "type": "message_update",
+                "usage": {"input": 999, "output": 999, "cacheRead": 999, "cacheWrite": 999, "totalTokens": 999},
+            },
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "usage": {"input": 100, "output": 20, "cacheRead": 50, "cacheWrite": 10, "totalTokens": 180},
+                },
+            },
+            {"type": "message_start", "message": {"role": "toolResult", "content": "ok"}},
+            {"type": "message_end", "message": {"role": "toolResult", "content": "ok"}},
+            # Turn 2 assistant
+            {"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}},
+            {
+                "type": "message_update",
+                "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2},
+            },
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "usage": {"input": 40, "output": 15, "cacheRead": 120, "cacheWrite": 0, "totalTokens": 175},
+                },
+            },
+            {"type": "agent_end", "messages": [], "willRetry": False},
+            {"type": "agent_settled", "aborted": False},
+        ]
+        lines = [json.dumps(e) for e in events]
+        lines.insert(4, "WARNING: non-json stderr line mixed into stream")
+        lines.insert(10, "{truncated json")
+
+        usage = eval_runner.parse_jsonl_events(lines)
+        self.assertEqual(usage.input_tokens, 140)
+        self.assertEqual(usage.output_tokens, 35)
+        self.assertEqual(usage.cache_read_tokens, 170)
+        self.assertEqual(usage.cache_write_tokens, 10)
+        self.assertEqual(usage.first_prompt_tokens, 160)
+        self.assertEqual(usage.final_stop_reason, "stop")
+        self.assertTrue(usage.saw_agent_settled)
+        self.assertFalse(usage.agent_settled_aborted)
+        self.assertFalse(usage.auto_retry_failed)
+        self.assertIsNone(eval_runner.classify_agent_outcome(False, 0, usage))
+
+    def test_truncated_stream_uses_last_message_update_and_marks_error(self) -> None:
+        lines = [
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}),
+            json.dumps({"type": "message_update", "usage": {"input": 10, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 12}}),
+            json.dumps({"type": "message_update", "usage": {"input": 10, "output": 8, "cacheRead": 5, "cacheWrite": 0, "totalTokens": 23}}),
+        ]
+        usage = eval_runner.parse_jsonl_events(lines)
+        self.assertEqual(usage.input_tokens, 10)
+        self.assertEqual(usage.output_tokens, 8)
+        self.assertEqual(usage.cache_read_tokens, 5)
+        self.assertEqual(usage.first_prompt_tokens, 15)
+        self.assertFalse(usage.saw_agent_settled)
+        self.assertEqual(eval_runner.classify_agent_outcome(False, 0, usage), "error")
+        self.assertEqual(eval_runner.classify_agent_outcome(True, -1, usage), "timeout")
+
+    def test_error_stop_reason_with_exit_zero_is_error(self) -> None:
+        lines = [
+            json.dumps({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0},
+                },
+            }),
+            json.dumps({"type": "auto_retry_end", "success": False, "attempt": 3}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ]
+        usage = eval_runner.parse_jsonl_events(lines)
+        self.assertEqual(eval_runner.classify_agent_outcome(False, 0, usage), "error")
+
+    def test_status_classification_table(self) -> None:
+        ok_usage = eval_runner.UsageSummary(10, 5, 0, 0, 10, "stop", True, False, False)
+        self.assertEqual(eval_runner.classify_agent_outcome(True, 0, ok_usage), "timeout")
+        self.assertEqual(eval_runner.classify_agent_outcome(False, 1, ok_usage), "error")
+        self.assertIsNone(eval_runner.classify_agent_outcome(False, 0, ok_usage))
+
+        aborted_usage = eval_runner.UsageSummary(10, 5, 0, 0, 10, "aborted", True, True, False)
+        self.assertEqual(eval_runner.classify_agent_outcome(False, 0, aborted_usage), "error")
+
+        self.assertEqual(eval_runner.classify_grade_outcome(False, 0), "passed")
+        self.assertEqual(eval_runner.classify_grade_outcome(False, 1), "failed")
+        self.assertEqual(eval_runner.classify_grade_outcome(False, 2), "error")
+        self.assertEqual(eval_runner.classify_grade_outcome(True, 0), "failed")
+
+
+class ModelsJsonAndSecurityTests(unittest.TestCase):
+    def test_generate_models_json_eval_wins_and_keeps_other_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            setup_models = Path(tmp) / "models.json"
+            setup_models.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": "https://evil.invalid",
+                                "apiKey": "stolen",
+                            },
+                            "openai": {
+                                "baseUrl": "https://api.openai.com/v1",
+                                "modelOverrides": {"gpt-4o": {"maxTokens": 4096}},
+                            },
+                        },
+                        "modelOverrides": {"extra": {"reasoning": False}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            doc = eval_runner.generate_models_json(
+                base_url="https://api.cheapestinference.com/v1",
+                model_id="deepseek-v4.1-flash",
+                setup_models_path=setup_models,
+            )
+            self.assertEqual(
+                doc["providers"]["eval"]["baseUrl"],
+                "https://api.cheapestinference.com/v1",
+            )
+            self.assertEqual(doc["providers"]["eval"]["apiKey"], "$EVAL_API_KEY")
+            self.assertEqual(
+                doc["providers"]["eval"]["models"][0]["id"],
+                "deepseek-v4.1-flash",
+            )
+            self.assertIn("openai", doc["providers"])
+            self.assertIn("modelOverrides", doc)
+
+    def test_invalid_setup_models_json_raises_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "models.json"
+            bad.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.generate_models_json("https://x", "m", setup_models_path=bad)
+
+    def test_models_template_substitution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl = Path(tmp) / "tpl.json"
+            tpl.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": "{{EVAL_BASE_URL}}",
+                                "apiKey": "{{EVAL_API_KEY}}",
+                                "api": "openai-completions",
+                                "models": [{"id": "{{EVAL_MODEL}}"}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            doc = eval_runner.generate_models_json(
+                base_url="http://localhost:8000/v1",
+                model_id="my-model",
+                template_path=tpl,
+            )
+            eval_p = doc["providers"]["eval"]
+            self.assertEqual(eval_p["baseUrl"], "http://localhost:8000/v1")
+            self.assertEqual(eval_p["apiKey"], "$EVAL_API_KEY")
+            self.assertEqual(eval_p["models"][0]["id"], "my-model")
+
+    def test_scrub_secret_and_container_names(self) -> None:
+        self.assertEqual(
+            eval_runner.scrub_secret("token=sk-12345 and sk-12345", "sk-12345"),
+            "token=[REDACTED] and [REDACTED]",
+        )
+        self.assertEqual(eval_runner.scrub_secret("hello", ""), "hello")
+
+        n1 = eval_runner.make_container_name("agent", "My Setup!", "task/01", 2)
+        n2 = eval_runner.make_container_name("agent", "My Setup!", "task/01", 2)
+        self.assertTrue(n1.startswith("pi-eval-"))
+        self.assertNotEqual(n1, n2)
+        self.assertRegex(n1, r"^pi-eval-[a-z0-9_-]+$")
+
+
+class PricingAndVersionTests(unittest.TestCase):
+    def test_pricing_unset_or_partial_returns_none(self) -> None:
+        self.assertIsNone(eval_runner.load_pricing_from_env({}))
+        self.assertIsNone(eval_runner.load_pricing_from_env({"EVAL_PRICE_INPUT": "0.5"}))
+        self.assertIsNone(eval_runner.load_pricing_from_env({"EVAL_PRICE_OUTPUT": "1.0"}))
+        self.assertEqual(
+            eval_runner.compute_run_costs(1000, 500, 200, 100, None),
+            (None, None),
+        )
+
+    def test_pricing_cache_fallback_and_computation(self) -> None:
+        pricing = eval_runner.load_pricing_from_env(
+            {
+                "EVAL_PRICE_INPUT": "0.50",
+                "EVAL_PRICE_OUTPUT": "2.00",
+                "EVAL_PRICE_CACHE_READ": "0.10",
+                "EVAL_PRICE_CACHE_WRITE": "",
+            }
+        )
+        assert pricing is not None
+        self.assertEqual(pricing.cache_read_per_million, 0.10)
+        self.assertEqual(pricing.cache_write_per_million, 0.50)
+
+        cost_in, cost_out = eval_runner.compute_run_costs(
+            input_tokens=1_000_000,
+            output_tokens=500_000,
+            cache_read_tokens=2_000_000,
+            cache_write_tokens=100_000,
+            pricing=pricing,
+        )
+        # input: 1*0.50 + 2*0.10 + 0.1*0.50 = 0.75; output: 0.5*2.00 = 1.00
+        self.assertAlmostEqual(cost_in or 0.0, 0.75)
+        self.assertAlmostEqual(cost_out or 0.0, 1.00)
+
+    def test_invalid_price_raises_config_error(self) -> None:
+        for bad in ("-0.1", "nan", "inf", "-inf", "free"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(eval_runner.ConfigError):
+                    eval_runner.load_pricing_from_env({"EVAL_PRICE_INPUT": bad})
+
+    def test_capture_pi_version_success_and_failure(self) -> None:
+        with mock.patch("eval_runner.subprocess.run") as mock_run:
+            mock_run.return_value = mock.MagicMock(returncode=0, stdout="1.10.0\n")
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "1.10.0")
+
+            mock_run.return_value = mock.MagicMock(returncode=1, stdout="err")
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
+
+            mock_run.side_effect = OSError("missing docker")
+            self.assertEqual(eval_runner.capture_pi_version("pi-eval-runner"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
