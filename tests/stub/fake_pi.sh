@@ -217,7 +217,10 @@ assert providers["eval"]["models"][0]["id"] != "wrong-model", "eval provider mus
 assert "custom" in providers, "other setup providers must be preserved"
 PY
 
-    if grep -rn "HIDDEN_MARKER_DO_NOT_LEAK_7f3c9a" /workspace /pi-setup "$agent_dir" /usr/local /opt 2>/dev/null; then
+    # Assembled from two parts so that this script, installed under /opt,
+    # never contains the marker itself.
+    marker="HIDDEN_MARKER_DO_NOT_LEAK_""7f3c9a"
+    if grep -rn -- "$marker" /workspace /pi-setup "$agent_dir" /usr/local /opt 2>/dev/null; then
       assert_fail "hidden marker found inside agent container"
     fi
 

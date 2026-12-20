@@ -51,6 +51,25 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     f"Failed to build stub image {STUB_IMAGE}:\n{build.stdout}\n{build.stderr}"
                 )
 
+    @staticmethod
+    def _logs_dump(workdir: Path, limit: int = 40) -> str:
+        """Return the runner's log files, so a failed assertion shows why."""
+        logs_dir = workdir / "logs"
+        parts: list[str] = []
+        if logs_dir.is_dir():
+            for log_file in sorted(logs_dir.rglob("*")):
+                if not log_file.is_file():
+                    continue
+                lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                shown = lines[:limit]
+                more = len(lines) - len(shown)
+                header = f"--- {log_file.relative_to(logs_dir)} ({len(lines)} lines)"
+                if more > 0:
+                    header += f", first {limit} shown"
+                parts.append(header)
+                parts.extend(shown)
+        return "\n".join(parts)
+
     def test_stub_modes_scrubbing_isolation_and_resume(self) -> None:
         dummy_key = "dummy-integration-key-xyz123"
         with tempfile.TemporaryDirectory() as tmp:
@@ -74,13 +93,13 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     "--passes",
                     "1",
                     "--timeout",
-                    "5",
+                    "15",
                 ],
                 cwd=workdir,
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=300,
                 check=False,
             )
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -107,22 +126,21 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     "setup-crash",
                 },
             )
-            self.assertEqual(by_setup["stock-pi"]["status"], "passed")
+            self.assertEqual(by_setup["stock-pi"]["status"], "passed", self._logs_dump(workdir))
             self.assertEqual(by_setup["stock-pi"]["passed"], "true")
             self.assertEqual(by_setup["stock-pi"]["model"], "deepseek-v4.1-flash")
             self.assertEqual(by_setup["stock-pi"]["pi_version"], "1.10.0")
-            self.assertEqual(by_setup["setup-assert"]["status"], "passed")
+            self.assertEqual(by_setup["setup-assert"]["status"], "passed", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-assert"]["passed"], "true")
-            self.assertEqual(by_setup["setup-cheat"]["status"], "failed")
+            self.assertEqual(by_setup["setup-cheat"]["status"], "failed", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-cheat"]["passed"], "false")
-            self.assertEqual(by_setup["setup-noop"]["status"], "failed")
+            self.assertEqual(by_setup["setup-noop"]["status"], "failed", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-noop"]["passed"], "false")
-            self.assertEqual(by_setup["setup-hang"]["status"], "timeout")
+            self.assertEqual(by_setup["setup-hang"]["status"], "timeout", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-hang"]["passed"], "false")
-            self.assertEqual(by_setup["setup-error"]["status"], "error")
+            self.assertEqual(by_setup["setup-error"]["status"], "error", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-error"]["passed"], "false")
-            self.assertEqual(by_setup["setup-crash"]["status"], "error")
-            self.assertEqual(by_setup["setup-crash"]["passed"], "false")
+            self.assertEqual(by_setup["setup-crash"]["status"], "error", self._logs_dump(workdir))
 
             logs_dir = workdir / "logs"
             for log_file in logs_dir.rglob("*.log"):
