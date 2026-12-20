@@ -127,7 +127,7 @@ docker run --rm --network none --user <uid>:<gid> -w /grade \
 ### 3.4 Runner CLI
 
 Flags from the spec, unchanged names and defaults: `--passes` (3), `--timeout`
-(300), `--setups-dir` (`setups`), `--tasks-dir` (`tasks`), `--results`
+(300; 600 since 0.2.0, see `docs/DEVIATIONS.md` D19), `--setups-dir` (`setups`), `--tasks-dir` (`tasks`), `--results`
 (`results.csv`), `--summary-only`.
 
 Additive flags (recorded as a deviation):

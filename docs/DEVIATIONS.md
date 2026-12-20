@@ -1,7 +1,7 @@
 # Deviations from the specification
 
 Every entry names what differs from `docs/SPEC-v1.md`, why, and the evidence.
-Additions made by the implementation branches are merged here in wave 2.
+Additions found during implementation are merged into this list.
 
 ## D1: Pi package and version
 
@@ -109,10 +109,8 @@ Additions made by the implementation branches are merged here in wave 2.
   per million tokens). pi's `usage.cost` is not used.
 - **Why**: the owner's public Reddit reply promises cost per solve for v1; one
   computation method keeps the numbers reproducible.
-- **Evidence**: owner decision of 2026-12-20 (message
-  `01a294e5-7fb9-702c-812c-2c18592da8fd`): "v1 IS FROZEN ... ONE EXCEPTION,
-  owner-approved because his public Reddit reply promises it for v1: COST PER
-  SOLVE, minimal".
+- **Evidence**: owner decision of 2026-12-20: v1 is frozen except for this one
+  addition, because the public Reddit reply promises cost per solve for v1.
 
 ## D12: Pinned base image tag
 

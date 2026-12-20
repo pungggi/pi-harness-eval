@@ -25,10 +25,10 @@ Not in 0.2.0: a cost cap (`--max-cost`), the two-tier model matrix, task packs.
 3. An independent read-only review examines `v1.1`. Findings are fixed on `v1.1`
    and a second review pass confirms them.
 4. The real run happens on `v1.1` inside the flat-rate window, at list price:
-   `stock-pi`, all tasks, one pass, with `--timeout 600`. The `E2E Eval`
-   workflow defaults to 600 seconds; the runner's own default stays at 300
-   seconds, as the specification fixes it. The compaction task must show at
-   least one compaction in its events.
+   `stock-pi`, all tasks, one pass, with `--timeout 600`. Since 0.2.0 the
+   runner's default is 600 seconds as well (`docs/DEVIATIONS.md`, D19), and
+   the `E2E Eval` workflow defaults to 600 seconds too. The compaction task
+   must show at least one compaction in its events.
 5. Only then `v1.1` is merged into `main`. Versions are tagged by the
    maintainer after acceptance; nothing is published.
 

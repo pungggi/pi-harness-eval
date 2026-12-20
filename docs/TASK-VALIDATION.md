@@ -21,11 +21,11 @@ Docker is unavailable on this host, so `--mode docker` runs later in CI.
 
 ## `check_tasks.py` in `local` mode (Git Bash)
 
-Wave 4 re-validation (isolated venv `%TEMP%\pi-eval-verify-venv\Scripts\python.exe`,
-`-I -B` active):
+Re-validation after the first review, with an isolated interpreter
+(`<venv>\Scripts\python.exe`, `-I -B` active):
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe" --solutions-dir <repo>/solutions
+PYTHONDONTWRITEBYTECODE=1 <venv>\Scripts\python.exe scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe" --solutions-dir <repo>/solutions
 ```
 
 Output (exit code `0`):
@@ -52,7 +52,7 @@ Output (exit code `0`):
 Command:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode pytest --solutions-dir <repo>/solutions
+PYTHONDONTWRITEBYTECODE=1 <venv>\Scripts\python.exe scripts/check_tasks.py --mode pytest --solutions-dir <repo>/solutions
 ```
 
 Output (exit code `0`):
@@ -108,7 +108,7 @@ FAILED tasks/task_01_bugfix/tests/test_durations_hidden.py::test_negative_compou
 Command:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe -I -B -m pytest tasks/task_02_refactor/tests -c tasks/task_02_refactor/tests/pytest.ini --rootdir=tasks/task_02_refactor -p no:cacheprovider --continue-on-collection-errors -q --tb=line
+PYTHONDONTWRITEBYTECODE=1 <venv>\Scripts\python.exe -I -B -m pytest tasks/task_02_refactor/tests -c tasks/task_02_refactor/tests/pytest.ini --rootdir=tasks/task_02_refactor -p no:cacheprovider --continue-on-collection-errors -q --tb=line
 ```
 
 Failing tests (exit code `1`, `13 failed, 2 passed in 0.06s`):

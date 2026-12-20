@@ -303,9 +303,8 @@ Assuming ~2,500 initial tokens for `stock-pi` (system prompt, 4 tool schemas,
     compaction, making prompt bloat visibly expensive in both runtime and
     tokens.
 - **Time budget (`--timeout 600`)**: The v1.1 evaluation runs use
-  `--timeout 600` (the `E2E Eval` workflow defaults to 600 seconds, while the
-  runner CLI default remains 300 seconds per `docs/PLAN-v1.1.md` section 2 item
-  4). Each summarization call inherits the run's thinking level and is budgeted
+  `--timeout 600` (the runner default since 0.2.0 and the `E2E Eval` workflow
+  default). Each summarization call inherits the run's thinking level and is budgeted
   at **20 to 45 seconds**. With 16 to 17 turns at 5 to 15 seconds per turn (80
   to 255 seconds):
   - **2 compactions (lower bound)**: +40 to +90 seconds -> **120 to 345 seconds**
