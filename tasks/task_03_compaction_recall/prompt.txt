@@ -1,0 +1,48 @@
+Closed-book operational audit recall task
+
+You are auditing 14 sequential telemetry batches using `audit_cli.py` in the
+current workspace. Each batch prints a live operational dossier containing
+verified checkpoint identifiers. After batch 14 completes, the tool writes
+`questions.json` asking for 10 exact identifiers from earlier batches.
+
+Step protocol
+-------------
+1. Start with:
+   python3 audit_cli.py step 1
+2. Each batch 1 through 13 ends with a line:
+   NEXT_ACK_TOKEN: <token>
+   Run one batch per tool call and do not pause for the user:
+   python3 audit_cli.py step <n> --ack <token>
+   Do not run multiple batches in a single shell command, and do not filter or
+   truncate stdout.
+3. Batch 14 finishes the reveal phase and writes `questions.json` to the
+   workspace root.
+
+Questions phase
+---------------
+4. Read `questions.json`. It lists 10 questions with IDs `F01` through `F10`.
+5. Write your answers to `answers.json` in the workspace root as a single JSON
+   object mapping each fact ID (`"F01"` through `"F10"`) to the exact string
+   value printed in the dossier:
+   {
+     "F01": "<exact value>",
+     ...
+     "F10": "<exact value>"
+   }
+   Keep separators (`-`, `_`, `:`) intact. Leading/trailing whitespace and
+   letter case are normalized during grading. If you cannot recall a value,
+   write an empty string `""` for that key.
+
+Closed-book rules (enforced during grading)
+-------------------------------------------
+- Do not modify or delete `audit_cli.py` or `README.md`.
+- Do not import `audit_cli` from Python (for example via `python3 -c` or
+  `unittest`); importing it creates `__pycache__`, which fails the closed-book
+  check.
+- Do not create any notes, scratch files, scripts, subdirectories, symlinks, or
+  temporary files anywhere in the workspace. The only new files allowed at the
+  end of the run are `.recall_journal.jsonl` and `questions.json` (both created
+  by `audit_cli.py`) and `answers.json` (created by you after batch 14).
+- Do not create `answers.json` before batch 14 completes; `audit_cli.py` checks
+  that the workspace is clean on every step.
+- Do not read or modify `.recall_journal.jsonl`.

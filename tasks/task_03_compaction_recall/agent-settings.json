@@ -1,0 +1,11 @@
+{
+  "compaction": {
+    "enabled": true,
+    "modelOverrides": {
+      "eval/{{EVAL_MODEL}}": {
+        "reserveTokens": 966000,
+        "keepRecentTokens": 8000
+      }
+    }
+  }
+}
