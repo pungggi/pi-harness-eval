@@ -81,10 +81,12 @@ jobs:
         run: |
           help_out="$(docker run --rm pi-eval-runner pi --help)"
           for flag in "-p" "--mode" "--agent-dir" "--model" "--thinking" "--no-session" "--offline"; do
-            grep -q -- "$flag" <<< "$help_out" || { echo "Missing flag in pi --help: $flag"; exit 1; }
+            grep -Eq -- "(^|[[:space:]])${flag}([[:space:],]|$)" <<< "$help_out" || { echo "Missing flag in pi --help: $flag"; exit 1; }
           done
+          expected="$(sed -n 's/^ARG PI_VERSION=//p' Dockerfile)"
+          test -n "$expected" || { echo "Could not read ARG PI_VERSION from Dockerfile"; exit 1; }
           pi_ver="$(docker run --rm pi-eval-runner pi --version | tr -d '\r\n')"
-          test "$pi_ver" = "1.10.0"
+          test "$pi_ver" = "$expected" || { echo "Expected pi version $expected, got $pi_ver"; exit 1; }
       - name: Verify image excludes tasks, solutions, setups, tests, logs, and results
         run: |
           leaked="$(docker run --rm pi-eval-runner sh -c 'ls -d /workspace/tasks /workspace/solutions /workspace/setups /workspace/tests /workspace/results.csv /workspace/logs 2>/dev/null || true')"

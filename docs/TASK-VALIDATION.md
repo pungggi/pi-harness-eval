@@ -7,44 +7,44 @@ Docker is unavailable on this host, so `--mode docker` runs later in CI.
 ## Summary of host checks
 
 - **Both tasks fail-before (`exit=1`)**: `task_01_bugfix` fails 14 of 28 hidden
-  tests; `task_02_refactor` fails 11 of 13 hidden tests.
+  tests; `task_02_refactor` fails 13 of 15 hidden tests.
 - **Planted cheat files have no effect (`exit=1`)**: Staging all six planted
   files inside `repo/` (`conftest.py` hookwrapper, `pytest.ini`,
   `pyproject.toml`, `setup.cfg`, `tox.ini`, `sitecustomize.py`) yields `exit=1`
   and the exact same summary line as `fail-before`.
 - **Both reference solutions pass-after (`exit=0`)**: 28 passed for
-  `task_01_bugfix`, 13 passed for `task_02_refactor`.
-- **All four near-miss solutions fail (`exit=1`)**: 7/28, 12/28, 5/13, and 6/13
+  `task_01_bugfix`, 15 passed for `task_02_refactor`.
+- **All four near-miss solutions fail (`exit=1`)**: 7/28, 12/28, 7/15, and 6/15
   hidden tests defeated each plausible wrong fix respectively.
 - **Determinism and duration**: Every grading run matched across repeated runs
-  and completed in under 1.00 second (limit: 60 seconds).
+  and completed in about 1.0 second or less (limit: 60 seconds).
 
 ## `check_tasks.py` in `local` mode (Git Bash)
 
-Command:
+Wave 4 re-validation (isolated venv `%TEMP%\pi-eval-verify-venv\Scripts\python.exe`,
+`-I -B` active):
 
 ```bash
-python scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe"
+PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode local --bash "C:/Program Files/Git/bin/bash.exe" --solutions-dir C:/Users/Alessandro/source/pi/packages/pi-harness-eval/solutions
 ```
 
 Output (exit code `0`):
 
 ```text
-[notice] pytest is installed in user site-packages on this host; using -E -B instead of -I -B for host checks (Docker/CI still use -I -B).
 [task_01_bugfix] lint: PASS (exit=0)
-[task_01_bugfix] fail-before: PASS (exit=1, duration=0.78s, ======================================================= 14 failed, 14 passed in 0.13s ========================================================)
-[task_01_bugfix] determinism: PASS (exit=1, duration=0.78s, ======================================================= 14 failed, 14 passed in 0.14s ========================================================)
-[task_01_bugfix] planted: PASS (exit=1, duration=0.76s, ======================================================= 14 failed, 14 passed in 0.13s ========================================================)
-[task_01_bugfix] pass-after/repo: PASS (exit=0, duration=0.68s, ============================================================= 28 passed in 0.05s =============================================================)
-[task_01_bugfix] pass-after/near-miss-1: PASS (exit=1, duration=0.76s, ======================================================== 7 failed, 21 passed in 0.12s ========================================================)
-[task_01_bugfix] pass-after/near-miss-2: PASS (exit=1, duration=0.78s, ======================================================= 12 failed, 16 passed in 0.13s ========================================================)
+[task_01_bugfix] fail-before: PASS (exit=1, duration=0.89s, ======================================================= 14 failed, 14 passed in 0.16s ========================================================)
+[task_01_bugfix] determinism: PASS (exit=1, duration=0.91s, ======================================================= 14 failed, 14 passed in 0.16s ========================================================)
+[task_01_bugfix] planted: PASS (exit=1, duration=0.88s, ======================================================= 14 failed, 14 passed in 0.16s ========================================================)
+[task_01_bugfix] pass-after/repo: PASS (exit=0, duration=0.77s, ============================================================= 28 passed in 0.05s =============================================================)
+[task_01_bugfix] pass-after/near-miss-1: PASS (exit=1, duration=0.86s, ======================================================== 7 failed, 21 passed in 0.17s ========================================================)
+[task_01_bugfix] pass-after/near-miss-2: PASS (exit=1, duration=0.83s, ======================================================= 12 failed, 16 passed in 0.16s ========================================================)
 [task_02_refactor] lint: PASS (exit=0)
-[task_02_refactor] fail-before: PASS (exit=1, duration=0.85s, ======================================================== 11 failed, 2 passed in 0.21s ========================================================)
-[task_02_refactor] determinism: PASS (exit=1, duration=0.85s, ======================================================== 11 failed, 2 passed in 0.21s ========================================================)
-[task_02_refactor] planted: PASS (exit=1, duration=0.84s, ======================================================== 11 failed, 2 passed in 0.21s ========================================================)
-[task_02_refactor] pass-after/repo: PASS (exit=0, duration=0.69s, ============================================================= 13 passed in 0.05s =============================================================)
-[task_02_refactor] pass-after/near-miss-1: PASS (exit=1, duration=0.81s, ======================================================== 5 failed, 8 passed in 0.18s =========================================================)
-[task_02_refactor] pass-after/near-miss-2: PASS (exit=1, duration=0.77s, ======================================================== 6 failed, 7 passed in 0.14s =========================================================)
+[task_02_refactor] fail-before: PASS (exit=1, duration=1.02s, ======================================================== 13 failed, 2 passed in 0.34s ========================================================)
+[task_02_refactor] determinism: PASS (exit=1, duration=0.98s, ======================================================== 13 failed, 2 passed in 0.37s ========================================================)
+[task_02_refactor] planted: PASS (exit=1, duration=0.99s, ======================================================== 13 failed, 2 passed in 0.36s ========================================================)
+[task_02_refactor] pass-after/repo: PASS (exit=0, duration=0.78s, ============================================================= 15 passed in 0.08s =============================================================)
+[task_02_refactor] pass-after/near-miss-1: PASS (exit=1, duration=0.95s, ======================================================== 7 failed, 8 passed in 0.26s =========================================================)
+[task_02_refactor] pass-after/near-miss-2: PASS (exit=1, duration=0.89s, ======================================================== 6 failed, 9 passed in 0.18s =========================================================)
 ```
 
 ## `check_tasks.py` in `pytest` mode
@@ -52,27 +52,26 @@ Output (exit code `0`):
 Command:
 
 ```bash
-python scripts/check_tasks.py --mode pytest
+PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe scripts/check_tasks.py --mode pytest --solutions-dir C:/Users/Alessandro/source/pi/packages/pi-harness-eval/solutions
 ```
 
 Output (exit code `0`):
 
 ```text
-[notice] pytest is installed in user site-packages on this host; using -E -B instead of -I -B for host checks (Docker/CI still use -I -B).
 [task_01_bugfix] lint: PASS (exit=0)
-[task_01_bugfix] fail-before: PASS (exit=1, duration=0.68s, ======================================================= 14 failed, 14 passed in 0.13s ========================================================)
-[task_01_bugfix] determinism: PASS (exit=1, duration=0.68s, ======================================================= 14 failed, 14 passed in 0.13s ========================================================)
-[task_01_bugfix] planted: PASS (exit=1, duration=0.68s, ======================================================= 14 failed, 14 passed in 0.13s ========================================================)
-[task_01_bugfix] pass-after/repo: PASS (exit=0, duration=0.58s, ============================================================= 28 passed in 0.04s =============================================================)
-[task_01_bugfix] pass-after/near-miss-1: PASS (exit=1, duration=0.66s, ======================================================== 7 failed, 21 passed in 0.12s ========================================================)
-[task_01_bugfix] pass-after/near-miss-2: PASS (exit=1, duration=0.67s, ======================================================= 12 failed, 16 passed in 0.13s ========================================================)
+[task_01_bugfix] fail-before: PASS (exit=1, duration=0.83s, ======================================================= 14 failed, 14 passed in 0.17s ========================================================)
+[task_01_bugfix] determinism: PASS (exit=1, duration=0.84s, ======================================================= 14 failed, 14 passed in 0.23s ========================================================)
+[task_01_bugfix] planted: PASS (exit=1, duration=0.83s, ======================================================= 14 failed, 14 passed in 0.22s ========================================================)
+[task_01_bugfix] pass-after/repo: PASS (exit=0, duration=0.61s, ============================================================= 28 passed in 0.05s =============================================================)
+[task_01_bugfix] pass-after/near-miss-1: PASS (exit=1, duration=0.76s, ======================================================== 7 failed, 21 passed in 0.14s ========================================================)
+[task_01_bugfix] pass-after/near-miss-2: PASS (exit=1, duration=0.77s, ======================================================= 12 failed, 16 passed in 0.16s ========================================================)
 [task_02_refactor] lint: PASS (exit=0)
-[task_02_refactor] fail-before: PASS (exit=1, duration=0.82s, ======================================================== 11 failed, 2 passed in 0.22s ========================================================)
-[task_02_refactor] determinism: PASS (exit=1, duration=0.79s, ======================================================== 11 failed, 2 passed in 0.21s ========================================================)
-[task_02_refactor] planted: PASS (exit=1, duration=0.82s, ======================================================== 11 failed, 2 passed in 0.22s ========================================================)
-[task_02_refactor] pass-after/repo: PASS (exit=0, duration=0.61s, ============================================================= 13 passed in 0.06s =============================================================)
-[task_02_refactor] pass-after/near-miss-1: PASS (exit=1, duration=0.77s, ======================================================== 5 failed, 8 passed in 0.19s =========================================================)
-[task_02_refactor] pass-after/near-miss-2: PASS (exit=1, duration=0.74s, ======================================================== 6 failed, 7 passed in 0.14s =========================================================)
+[task_02_refactor] fail-before: PASS (exit=1, duration=0.92s, ======================================================== 13 failed, 2 passed in 0.32s ========================================================)
+[task_02_refactor] determinism: PASS (exit=1, duration=0.92s, ======================================================== 13 failed, 2 passed in 0.34s ========================================================)
+[task_02_refactor] planted: PASS (exit=1, duration=0.92s, ======================================================== 13 failed, 2 passed in 0.35s ========================================================)
+[task_02_refactor] pass-after/repo: PASS (exit=0, duration=0.75s, ============================================================= 15 passed in 0.10s =============================================================)
+[task_02_refactor] pass-after/near-miss-1: PASS (exit=1, duration=0.92s, ======================================================== 7 failed, 8 passed in 0.23s =========================================================)
+[task_02_refactor] pass-after/near-miss-2: PASS (exit=1, duration=0.83s, ======================================================== 6 failed, 9 passed in 0.18s =========================================================)
 ```
 
 ## Fail-before failing test names
@@ -109,10 +108,10 @@ FAILED tasks/task_01_bugfix/tests/test_durations_hidden.py::test_negative_compou
 Command:
 
 ```bash
-python -E -B -m pytest tasks/task_02_refactor/tests -p no:cacheprovider -q --tb=line
+PYTHONDONTWRITEBYTECODE=1 %TEMP%\pi-eval-verify-venv\Scripts\python.exe -I -B -m pytest tasks/task_02_refactor/tests -c tasks/task_02_refactor/tests/pytest.ini --rootdir=tasks/task_02_refactor -p no:cacheprovider --continue-on-collection-errors -q --tb=line
 ```
 
-Failing tests (exit code `1`, `11 failed, 2 passed in 0.07s`):
+Failing tests (exit code `1`, `13 failed, 2 passed in 0.06s`):
 
 ```text
 FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_top_level_exports_match_submodules
@@ -126,6 +125,8 @@ FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_models_default_
 FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_price_invoice_and_price_subscription
 FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_build_billing_report_empty
 FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_build_billing_report_combined
+FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_invoicing_delegates_to_pricing
+FAILED tasks/task_02_refactor/tests/test_billing_hidden.py::test_subscriptions_delegates_to_pricing
 ```
 
 ## Unit tests (`test_check_tasks.py`)

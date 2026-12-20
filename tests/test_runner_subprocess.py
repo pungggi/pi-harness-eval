@@ -77,6 +77,9 @@ if sub == "run":
         sys.exit(0)
 
     if "--list-models" in args:
+        if mode == "preflight_sleep":
+            time.sleep(30)
+            sys.exit(0)
         if mode == "no_model":
             print("provider  model  context  max-out  thinking  images")
             sys.exit(0)
@@ -276,6 +279,9 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertIn("hook:", proc.stdout)
             self.assertIn("agent:", proc.stdout)
             self.assertIn("grade:", proc.stdout)
+            self.assertIn("src=<workspace-copy>", proc.stdout)
+            self.assertIn("src=<fresh-agent-dir>", proc.stdout)
+            self.assertIn("src=<grade-staging>", proc.stdout)
 
     def test_preflight_failures_exit_two(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -476,6 +482,190 @@ class RunnerSubprocessTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2)
             self.assertIn("EVAL_PRICE_INPUT", proc.stderr)
+
+    def test_ctrl_c_during_preflight_kills_container_and_returns_130(self) -> None:
+        import _thread
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            docker_log = root / "docker_calls.jsonl"
+            pid_dir = root / ".fake_docker_pids"
+            pid_dir.mkdir()
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+            results_csv = root / "results.csv"
+
+            def _interrupt_once_preflight_starts() -> None:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if list(pid_dir.glob("pi-eval-preflight-*.pid")):
+                        time.sleep(0.1)
+                        _thread.interrupt_main()
+                        return
+                    time.sleep(0.02)
+
+            interrupter = threading.Thread(target=_interrupt_once_preflight_starts, daemon=True)
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                        "EVAL_API_KEY": "dummy-key",
+                        "FAKE_DOCKER_MODE": "preflight_sleep",
+                        "FAKE_DOCKER_LOG": str(docker_log),
+                        "FAKE_DOCKER_PID_DIR": str(pid_dir),
+                    },
+                ):
+                    interrupter.start()
+                    code = eval_runner.main(
+                        [
+                            "--passes",
+                            "1",
+                            "--setups-dir",
+                            str(setups_dir),
+                            "--tasks-dir",
+                            str(tasks_dir),
+                            "--results",
+                            str(results_csv),
+                        ]
+                    )
+                    interrupter.join(timeout=5)
+            finally:
+                os.chdir(orig_cwd)
+
+            self.assertEqual(code, 130)
+            calls = [
+                json.loads(line)["args"]
+                for line in docker_log.read_text(encoding="utf-8").splitlines()
+            ]
+            preflight_runs = [
+                c for c in calls if c[0] == "run" and "--list-models" in c
+            ]
+            self.assertTrue(preflight_runs, calls)
+            name_idx = preflight_runs[0].index("--name") + 1
+            cname = preflight_runs[0][name_idx]
+            self.assertTrue(cname.startswith("pi-eval-preflight-"))
+            self.assertTrue(
+                any(c[0] == "kill" and c[1] == cname for c in calls),
+                f"Expected docker kill {cname} in {calls}",
+            )
+
+    def test_execute_single_run_preserves_symlinks_when_staging_grade_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+            outside_file = root / "host_secret.txt"
+            outside_file.write_text("do-not-copy", encoding="utf-8")
+            logs_dir = root / "logs"
+
+            # Verify symlink support on this OS before running the test.
+            probe = root / "probe_link"
+            try:
+                os.symlink(outside_file, probe)
+            except OSError as exc:
+                self.skipTest(f"symlinks not supported on this host: {exc}")
+            probe.unlink()
+
+            staged_checks: dict[str, bool] = {}
+
+            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False):
+                if "/usr/local/bin/eval-agent" in cmd:
+                    ws_mount = next(a for a in cmd if "target=/workspace" in a)
+                    ws_src = Path(ws_mount.split("src=", 1)[1].split(",", 1)[0])
+                    os.symlink(outside_file, ws_src / "link_to_host")
+                    os.symlink(root / "does_not_exist_target", ws_src / "dangling_link")
+                    lines = [
+                        json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2}}}) + "\n",
+                        json.dumps({"type": "agent_settled", "aborted": False}) + "\n",
+                    ]
+                    return 0, False, 0.1, lines
+                if "/grade/test_hidden.sh" in cmd:
+                    grade_mount = next(a for a in cmd if "target=/grade" in a)
+                    grade_src = Path(grade_mount.split("src=", 1)[1].split(",", 1)[0])
+                    staged_checks["valid_is_link"] = (grade_src / "repo" / "link_to_host").is_symlink()
+                    staged_checks["dangling_is_link"] = (grade_src / "repo" / "dangling_link").is_symlink()
+                    return 0, False, 0.1, []
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            tracker = eval_runner.ActiveContainerTracker()
+            with mock.patch("eval_runner._run_container_streaming", side_effect=fake_stream):
+                row = eval_runner.execute_single_run(
+                    eval_runner.RunSpec("stock-pi", "sample_bugfix", 1),
+                    setups_dir=setups_dir,
+                    tasks_dir=tasks_dir,
+                    logs_dir=logs_dir,
+                    image="pi-eval-runner",
+                    base_url="http://localhost",
+                    model_id="m",
+                    thinking=None,
+                    timeout_sec=10,
+                    grade_timeout_sec=10,
+                    template_path=None,
+                    keep_workdirs=False,
+                    api_key="k",
+                    tracker=tracker,
+                )
+            self.assertEqual(row.status, "passed")
+            self.assertTrue(staged_checks.get("valid_is_link"))
+            self.assertTrue(staged_checks.get("dangling_is_link"))
+
+    def test_execute_single_run_staging_failure_returns_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+            logs_dir = root / "logs"
+            real_copytree = shutil.copytree
+            call_count = 0
+
+            def fail_on_grade(src, dst, *args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                if call_count >= 2:
+                    raise shutil.Error("simulated staging copy error")
+                return real_copytree(src, dst, *args, **kwargs)
+
+            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False):
+                lines = [
+                    json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "usage": {"input": 5, "output": 3, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 8}}}) + "\n",
+                    json.dumps({"type": "agent_settled", "aborted": False}) + "\n",
+                ]
+                return 0, False, 0.2, lines
+
+            tracker = eval_runner.ActiveContainerTracker()
+            with (
+                mock.patch("eval_runner._run_container_streaming", side_effect=fake_stream),
+                mock.patch("eval_runner.shutil.copytree", side_effect=fail_on_grade),
+            ):
+                row = eval_runner.execute_single_run(
+                    eval_runner.RunSpec("stock-pi", "sample_bugfix", 1),
+                    setups_dir=setups_dir,
+                    tasks_dir=tasks_dir,
+                    logs_dir=logs_dir,
+                    image="pi-eval-runner",
+                    base_url="http://localhost",
+                    model_id="m",
+                    thinking=None,
+                    timeout_sec=10,
+                    grade_timeout_sec=10,
+                    template_path=None,
+                    keep_workdirs=False,
+                    api_key="k",
+                    tracker=tracker,
+                )
+            self.assertEqual(row.status, "error")
+            self.assertFalse(row.passed)
+            grade_log = (logs_dir / "stock-pi" / "sample_bugfix_pass1.grade.log").read_text(encoding="utf-8")
+            self.assertIn("Failed to stage grading directory", grade_log)
+            self.assertIn("simulated staging copy error", grade_log)
 
 
 if __name__ == "__main__":

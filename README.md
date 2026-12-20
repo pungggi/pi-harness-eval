@@ -141,6 +141,8 @@ Per-run logs are written under `logs/<setup>/` and scrubbed of `EVAL_API_KEY` be
 
 - **`<task>_pass<n>.log`**: Streamed JSONL event output from `pi` stdout (line-buffered so timed-out runs retain partial logs).
 - **`<task>_pass<n>.stderr.log`**: Captured stderr from `pi` (and hook failure notes if a setup hook failed).
+- **`<task>_pass<n>.hook.log`**: Captured stdout from `hooks/setup.sh`, created only when the setup defines a hook.
+- **`<task>_pass<n>.hook.stderr.log`**: Captured stderr from `hooks/setup.sh`, created only when the setup defines a hook.
 - **`<task>_pass<n>.grade.log`**: Combined output from `test_hidden.sh` during grading.
 
 ## Concurrency = 1
