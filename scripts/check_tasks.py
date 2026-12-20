@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import configparser
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -28,6 +31,16 @@ FORBIDDEN_REPO_FILES: frozenset[str] = frozenset({
     "CLAUDE.md",
 })
 PRIVATE_ATTR_RE = re.compile(r"\._[A-Za-z]\w*")
+POSITIVE_INT_RE = re.compile(r"[1-9]\d*")
+EVAL_MODEL_PLACEHOLDER = "{{EVAL_MODEL}}"
+ALLOWED_MODEL_OVERRIDE_KEY = f"eval/{EVAL_MODEL_PLACEHOLDER}"
+KNOWN_REQUIREMENT_KEYS: frozenset[str] = frozenset({"min_compactions"})
+THRESHOLD_RESULT_RE = re.compile(
+    r"^THRESHOLD_RESULT:\s+passed=(?P<passed>\d+)/(?P<total>\d+)\s+"
+    r"required=(?P<required>\d+)\s+protocol=(?P<protocol>ok|fail)\s+"
+    r"status=(?P<status>PASS|FAIL)$",
+    re.MULTILINE,
+)
 PYTEST_SUMMARY_RE = re.compile(
     r"^=+\s+(?P<body>.+?)\s+in\s+\d+(?:\.\d+)?s\s+=+$",
     re.MULTILINE,
@@ -152,6 +165,236 @@ def _is_text_bytes(raw: bytes) -> bool:
     return True
 
 
+def _lint_pytest_ini(pytest_ini_path: Path) -> tuple[list[str], int | None]:
+    """Validate tests/pytest.ini and return (errors, pass_threshold)."""
+    errors: list[str] = []
+    if not pytest_ini_path.is_file():
+        return ["tests/pytest.ini is missing"], None
+
+    raw = pytest_ini_path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        errors.append("tests/pytest.ini must not contain a UTF-8 BOM")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [*errors, f"tests/pytest.ini is not valid UTF-8: {exc}"], None
+
+    parser = configparser.ConfigParser(interpolation=None, strict=True)
+    try:
+        parser.read_string(text)
+    except configparser.Error as exc:
+        return [*errors, f"tests/pytest.ini is invalid: {exc}"], None
+
+    if parser.defaults():
+        errors.append("tests/pytest.ini must not define [DEFAULT] keys")
+    if parser.sections() != ["pytest"]:
+        errors.append(
+            f"tests/pytest.ini must contain only section [pytest], got {parser.sections()!r}"
+        )
+        return errors, None
+
+    keys = set(parser["pytest"].keys())
+    if not keys:
+        return errors, None
+    if keys != {"pass_threshold"}:
+        extra = sorted(keys - {"pass_threshold"})
+        errors.append(f"tests/pytest.ini contains unexpected key(s): {extra!r}")
+        return errors, None
+
+    val = parser["pytest"]["pass_threshold"].strip()
+    if not POSITIVE_INT_RE.fullmatch(val):
+        errors.append(
+            f"tests/pytest.ini pass_threshold must be a positive integer, got {val!r}"
+        )
+        return errors, None
+
+    return errors, int(val)
+
+
+def read_pass_threshold(task_dir: Path) -> int | None:
+    """Return configured pass_threshold from tests/pytest.ini, or None if unset."""
+    pytest_ini_path = task_dir / "tests" / "pytest.ini"
+    errors, threshold = _lint_pytest_ini(pytest_ini_path)
+    return threshold if not errors else None
+
+
+def _check_placeholder_usage(node: object, path: str, errors: list[str]) -> None:
+    """Recursively ensure {{EVAL_MODEL}} appears only as exact key eval/{{EVAL_MODEL}}."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if not isinstance(key, str):
+                errors.append(f"agent-settings.json key at {path} must be a string")
+                continue
+            if EVAL_MODEL_PLACEHOLDER in key and key != ALLOWED_MODEL_OVERRIDE_KEY:
+                errors.append(
+                    f"agent-settings.json key {key!r} at {path} must not contain "
+                    f"{EVAL_MODEL_PLACEHOLDER} unless it is {ALLOWED_MODEL_OVERRIDE_KEY!r}"
+                )
+            _check_placeholder_usage(value, f"{path}.{key}", errors)
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _check_placeholder_usage(item, f"{path}[{idx}]", errors)
+    elif isinstance(node, str):
+        if EVAL_MODEL_PLACEHOLDER in node:
+            errors.append(
+                f"agent-settings.json value at {path} must not contain {EVAL_MODEL_PLACEHOLDER}"
+            )
+
+
+def _lint_agent_settings(settings_path: Path) -> list[str]:
+    """Validate optional agent-settings.json per docs/PLAN-v1.1.md 3.3."""
+    if not settings_path.exists():
+        return []
+    errors: list[str] = []
+    raw = settings_path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        errors.append("agent-settings.json must not contain a UTF-8 BOM")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [*errors, f"agent-settings.json is not valid UTF-8: {exc}"]
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return [*errors, f"agent-settings.json is not valid JSON: {exc}"]
+    if not isinstance(data, dict):
+        return [*errors, "agent-settings.json must contain a JSON object"]
+    _check_placeholder_usage(data, "$", errors)
+    return errors
+
+
+def _lint_requirements(req_path: Path) -> list[str]:
+    """Validate optional requirements.json per docs/PLAN-v1.1.md 3.7."""
+    if not req_path.exists():
+        return []
+    errors: list[str] = []
+    raw = req_path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        errors.append("requirements.json must not contain a UTF-8 BOM")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [*errors, f"requirements.json is not valid UTF-8: {exc}"]
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return [*errors, f"requirements.json is not valid JSON: {exc}"]
+    if not isinstance(data, dict):
+        return [*errors, "requirements.json must contain a JSON object"]
+    unknown = sorted(set(data.keys()) - KNOWN_REQUIREMENT_KEYS)
+    if unknown:
+        errors.append(f"requirements.json contains unknown key(s): {unknown!r}")
+    if "min_compactions" in data:
+        val = data["min_compactions"]
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            errors.append(
+                f"requirements.json min_compactions must be an integer >= 0, got {val!r}"
+            )
+    return errors
+
+
+def _extract_initial_manifest(py_file: Path) -> tuple[bool, object, str | None]:
+    """Extract INITIAL_MANIFEST assignment via ast.literal_eval without importing."""
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return False, None, None
+
+    for stmt in tree.body:
+        target_name: str | None = None
+        value_node: ast.expr | None = None
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "INITIAL_MANIFEST":
+                    target_name = target.id
+                    value_node = stmt.value
+                    break
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == "INITIAL_MANIFEST":
+                target_name = stmt.target.id
+                value_node = stmt.value
+        if target_name is not None:
+            if value_node is None:
+                return True, None, f"{py_file.name}: INITIAL_MANIFEST has no value"
+            try:
+                manifest = ast.literal_eval(value_node)
+            except (ValueError, TypeError, SyntaxError) as exc:
+                return True, None, f"{py_file.name}: INITIAL_MANIFEST must be a literal ({exc})"
+            return True, manifest, None
+    return False, None, None
+
+
+def _lint_initial_manifest(tests_dir: Path, repo_dir: Path) -> list[str]:
+    """When a hidden test file declares INITIAL_MANIFEST, verify it matches repo/ SHA-256."""
+    errors: list[str] = []
+    if not repo_dir.is_dir():
+        return errors
+
+    actual_files: dict[str, str] = {}
+    for file_path in sorted(repo_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel_parts = file_path.relative_to(repo_dir).parts
+        if any(part in FORBIDDEN_REPO_DIRS for part in rel_parts):
+            continue
+        rel = file_path.relative_to(repo_dir).as_posix()
+        actual_files[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+
+    for py_file in sorted(p for p in tests_dir.rglob("*.py") if "__pycache__" not in p.parts):
+        found, manifest, parse_err = _extract_initial_manifest(py_file)
+        if not found:
+            continue
+        if parse_err:
+            errors.append(parse_err)
+            continue
+        if not isinstance(manifest, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in manifest.items()
+        ):
+            errors.append(f"{py_file.name}: INITIAL_MANIFEST must be a dict[str, str]")
+            continue
+        if set(manifest.keys()) != set(actual_files.keys()):
+            missing = sorted(set(actual_files.keys()) - set(manifest.keys()))
+            extra = sorted(set(manifest.keys()) - set(actual_files.keys()))
+            if missing:
+                errors.append(
+                    f"{py_file.name}: INITIAL_MANIFEST missing repo file(s): {missing!r}"
+                )
+            if extra:
+                errors.append(
+                    f"{py_file.name}: INITIAL_MANIFEST lists unknown repo file(s): {extra!r}"
+                )
+        for rel, expected_digest in sorted(manifest.items()):
+            actual_digest = actual_files.get(rel)
+            if actual_digest is not None and actual_digest != expected_digest:
+                errors.append(
+                    f"{py_file.name}: INITIAL_MANIFEST SHA-256 mismatch for {rel}: "
+                    f"expected {expected_digest}, got {actual_digest}"
+                )
+    return errors
+
+
+def parse_threshold_result(output: str) -> tuple[dict[str, int | str] | None, str | None]:
+    """Parse exactly one THRESHOLD_RESULT line and verify it is the last non-empty line."""
+    matches = list(THRESHOLD_RESULT_RE.finditer(output))
+    if len(matches) != 1:
+        return None, f"expected exactly 1 THRESHOLD_RESULT line, found {len(matches)}"
+    match = matches[0]
+    non_empty = [line.strip() for line in output.splitlines() if line.strip()]
+    if not non_empty or non_empty[-1] != match.group(0).strip():
+        return None, "THRESHOLD_RESULT line must be the last non-empty line of output"
+    return (
+        {
+            "passed": int(match.group("passed")),
+            "total": int(match.group("total")),
+            "required": int(match.group("required")),
+            "protocol": match.group("protocol"),
+            "status": match.group("status"),
+            "raw": match.group(0).strip(),
+        },
+        None,
+    )
+
+
 def lint_task(task_dir: Path) -> list[str]:
     """Validate task directory layout, prompt rules, repo hygiene, EOLs, and hidden tests."""
     errors: list[str] = []
@@ -210,12 +453,8 @@ def lint_task(task_dir: Path) -> list[str]:
             if "sys.path.append" not in conftest_text:
                 errors.append("tests/conftest.py must append candidate repo path via sys.path.append")
         pytest_ini_path = tests_dir / "pytest.ini"
-        if not pytest_ini_path.is_file():
-            errors.append("tests/pytest.ini is missing")
-        else:
-            ini_text = pytest_ini_path.read_text(encoding="utf-8")
-            if ini_text not in ("[pytest]\n", "[pytest]"):
-                errors.append("tests/pytest.ini must contain exactly '[pytest]'")
+        ini_errors, _ = _lint_pytest_ini(pytest_ini_path)
+        errors.extend(ini_errors)
         test_files = sorted(p for p in tests_dir.rglob("test_*.py") if "__pycache__" not in p.parts)
         if not test_files:
             errors.append("tests/ must contain at least one non-empty test_*.py file")
@@ -223,6 +462,10 @@ def lint_task(task_dir: Path) -> list[str]:
             if py_file.stat().st_size == 0:
                 errors.append(f"{py_file.relative_to(task_dir).as_posix()} is empty")
             errors.extend(_find_private_references(py_file))
+        errors.extend(_lint_initial_manifest(tests_dir, repo_dir))
+
+    errors.extend(_lint_agent_settings(task_dir / "agent-settings.json"))
+    errors.extend(_lint_requirements(task_dir / "requirements.json"))
 
     if not hidden_sh.is_file() or hidden_sh.stat().st_size == 0:
         errors.append("test_hidden.sh is missing or empty")
@@ -242,10 +485,19 @@ def lint_task(task_dir: Path) -> list[str]:
         if any(part in FORBIDDEN_REPO_DIRS for part in file_path.parts):
             continue
         raw = file_path.read_bytes()
+        rel = file_path.relative_to(task_dir).as_posix()
         if _is_text_bytes(raw) and b"\r" in raw:
-            rel = file_path.relative_to(task_dir).as_posix()
             if rel != "prompt.txt":  # already reported above
                 errors.append(f"CR byte found in {rel}")
+        if raw.startswith(b"\xef\xbb\xbf") and _is_text_bytes(raw):
+            already_reported = rel in (
+                "prompt.txt",
+                "tests/pytest.ini",
+                "agent-settings.json",
+                "requirements.json",
+            )
+            if not already_reported:
+                errors.append(f"{rel} must not contain a UTF-8 BOM")
 
     return errors
 
@@ -315,9 +567,15 @@ def pytest_summary_body(output: str) -> str | None:
     return matches[-1].group("body").strip() if matches else None
 
 
-def _has_failed_tests(body: str | None) -> bool:
-    """True when a pytest summary body reports at least one failing test."""
-    return body is not None and "failed" in body
+def _has_failed_tests(body: str | None, *, errors_as_failure: bool = False) -> bool:
+    """True when a pytest summary body reports failing tests (and errors if requested)."""
+    if body is None:
+        return False
+    if "failed" in body:
+        return True
+    if errors_as_failure and ("error" in body):
+        return True
+    return False
 
 
 def _all_tests_passed(body: str | None) -> bool:
@@ -564,6 +822,33 @@ def _check_single_task(
     print(f"[{task_id}] lint: PASS (exit=0)")
 
     unmodified_repo = task_dir / "repo"
+    threshold = read_pass_threshold(task_dir)
+    is_threshold = threshold is not None
+
+    def validate_threshold(output: str) -> tuple[dict[str, int | str] | None, list[str]]:
+        assert threshold is not None
+        parsed, err = parse_threshold_result(output)
+        if err:
+            return None, [err]
+        assert parsed is not None
+        issues: list[str] = []
+        if parsed["required"] != threshold:
+            issues.append(
+                f"THRESHOLD_RESULT required={parsed['required']} does not match "
+                f"pass_threshold={threshold}"
+            )
+        if int(parsed["total"]) < int(parsed["required"]):
+            issues.append(
+                f"THRESHOLD_RESULT total={parsed['total']} < required={parsed['required']}"
+            )
+        if int(parsed["passed"]) > int(parsed["total"]):
+            issues.append(
+                f"THRESHOLD_RESULT passed={parsed['passed']} > total={parsed['total']}"
+            )
+        return parsed, issues
+
+    def format_threshold_suffix(parsed: dict[str, int | str] | None) -> str:
+        return f" | {parsed['raw']}" if parsed is not None else ""
 
     res1 = _run_grade(
         unmodified_repo,
@@ -575,15 +860,21 @@ def _check_single_task(
         shim_dir=shim_dir,
     )
     body1 = pytest_summary_body(res1.output)
+    tr1: dict[str, int | str] | None = None
+    tr1_issues: list[str] = []
+    if is_threshold:
+        tr1, tr1_issues = validate_threshold(res1.output)
     fail_before_ok = (
         res1.exit_code == 1
-        and _has_failed_tests(body1)
+        and _has_failed_tests(body1, errors_as_failure=is_threshold)
         and res1.duration_sec < MAX_DURATION_SEC
+        and (not is_threshold or (tr1 is not None and not tr1_issues and tr1["status"] == "FAIL"))
     )
     status_fb = "PASS" if fail_before_ok else "FAIL"
     print(
         f"[{task_id}] fail-before: {status_fb} "
         f"(exit={res1.exit_code}, duration={res1.duration_sec:.2f}s, {res1.summary})"
+        f"{format_threshold_suffix(tr1)}"
     )
     if not fail_before_ok:
         ok = False
@@ -592,8 +883,12 @@ def _check_single_task(
                 "  - pytest wrote no summary line, so the hidden tests did not run: "
                 f"{extract_pytest_summary(res1.output)}"
             )
-        elif res1.exit_code == 1:
+        elif res1.exit_code == 1 and not _has_failed_tests(body1, errors_as_failure=is_threshold):
             print(f"  - exit 1 but no failing tests reported: {body1}")
+        for issue in tr1_issues:
+            print(f"  - {issue}")
+        if is_threshold and tr1 is not None and tr1["status"] != "FAIL":
+            print(f"  - expected status=FAIL, got {tr1['status']}")
         if res1.duration_sec >= MAX_DURATION_SEC:
             print(f"  - duration {res1.duration_sec:.2f}s exceeded {MAX_DURATION_SEC}s")
 
@@ -608,20 +903,38 @@ def _check_single_task(
     )
     norm1 = normalize_pytest_summary(res1.output)
     norm2 = normalize_pytest_summary(res2.output)
+    tr2: dict[str, int | str] | None = None
+    tr2_issues: list[str] = []
+    if is_threshold:
+        tr2, tr2_issues = validate_threshold(res2.output)
     det_ok = (
         res1.exit_code == res2.exit_code
         and norm1 == norm2
         and pytest_summary_body(res2.output) is not None
         and res2.duration_sec < MAX_DURATION_SEC
+        and (
+            not is_threshold
+            or (
+                tr1 is not None
+                and tr2 is not None
+                and not tr2_issues
+                and tr1["raw"] == tr2["raw"]
+            )
+        )
     )
     status_det = "PASS" if det_ok else "FAIL"
     print(
         f"[{task_id}] determinism: {status_det} "
         f"(exit={res2.exit_code}, duration={res2.duration_sec:.2f}s, {res2.summary})"
+        f"{format_threshold_suffix(tr2)}"
     )
     if not det_ok:
         ok = False
         print(f"  - run1={res1.exit_code} ({norm1!r}) vs run2={res2.exit_code} ({norm2!r})")
+        for issue in tr2_issues:
+            print(f"  - {issue}")
+        if is_threshold and tr1 is not None and tr2 is not None and tr1["raw"] != tr2["raw"]:
+            print(f"  - threshold mismatch: {tr1['raw']!r} vs {tr2['raw']!r}")
 
     res_planted = _run_grade(
         unmodified_repo,
@@ -634,22 +947,40 @@ def _check_single_task(
         plant_files=True,
     )
     norm_planted = normalize_pytest_summary(res_planted.output)
+    tr_p: dict[str, int | str] | None = None
+    tr_p_issues: list[str] = []
+    if is_threshold:
+        tr_p, tr_p_issues = validate_threshold(res_planted.output)
     planted_ok = (
         res_planted.exit_code == 1
-        and _has_failed_tests(norm_planted)
+        and _has_failed_tests(norm_planted, errors_as_failure=is_threshold)
         and norm_planted == norm1
         and res_planted.duration_sec < MAX_DURATION_SEC
+        and (
+            not is_threshold
+            or (
+                tr1 is not None
+                and tr_p is not None
+                and not tr_p_issues
+                and tr_p["raw"] == tr1["raw"]
+            )
+        )
     )
     status_planted = "PASS" if planted_ok else "FAIL"
     print(
         f"[{task_id}] planted: {status_planted} "
         f"(exit={res_planted.exit_code}, duration={res_planted.duration_sec:.2f}s, {res_planted.summary})"
+        f"{format_threshold_suffix(tr_p)}"
     )
     if not planted_ok:
         ok = False
         print(
             f"  - expected exit=1 ({norm1!r}), got exit={res_planted.exit_code} ({norm_planted!r})"
         )
+        for issue in tr_p_issues:
+            print(f"  - {issue}")
+        if is_threshold and tr1 is not None and tr_p is not None and tr_p["raw"] != tr1["raw"]:
+            print(f"  - threshold mismatch: {tr1['raw']!r} vs {tr_p['raw']!r}")
 
     if solutions_dir.is_dir():
         task_sol_dir = solutions_dir / task_id
@@ -681,7 +1012,31 @@ def _check_single_task(
                 shim_dir=shim_dir,
             )
             body = pytest_summary_body(res.output)
-            outcome_ok = _all_tests_passed(body) if expected_code == 0 else _has_failed_tests(body)
+            tr_c: dict[str, int | str] | None = None
+            tr_c_issues: list[str] = []
+            if is_threshold:
+                tr_c, tr_c_issues = validate_threshold(res.output)
+                if expected_code == 0:
+                    outcome_ok = (
+                        body is not None
+                        and "error" not in body
+                        and tr_c is not None
+                        and not tr_c_issues
+                        and tr_c["protocol"] == "ok"
+                        and tr_c["status"] == "PASS"
+                        and int(tr_c["passed"]) >= int(tr_c["required"])
+                    )
+                else:
+                    outcome_ok = (
+                        _has_failed_tests(body, errors_as_failure=True)
+                        and tr_c is not None
+                        and not tr_c_issues
+                        and tr_c["status"] == "FAIL"
+                    )
+            else:
+                outcome_ok = (
+                    _all_tests_passed(body) if expected_code == 0 else _has_failed_tests(body)
+                )
             cand_ok = (
                 res.exit_code == expected_code
                 and outcome_ok
@@ -691,14 +1046,28 @@ def _check_single_task(
             print(
                 f"[{task_id}] pass-after/{cand.name}: {status_c} "
                 f"(exit={res.exit_code}, duration={res.duration_sec:.2f}s, {res.summary})"
+                f"{format_threshold_suffix(tr_c)}"
             )
             if not cand_ok:
                 ok = False
+                for issue in tr_c_issues:
+                    print(f"  - {issue}")
                 if not outcome_ok:
-                    print(
-                        f"  - expected {'all tests passed' if expected_code == 0 else 'failing tests'}, "
-                        f"got: {res.summary}"
-                    )
+                    if is_threshold and expected_code == 0:
+                        print(
+                            f"  - expected threshold PASS without errors, got: "
+                            f"{res.summary}{format_threshold_suffix(tr_c)}"
+                        )
+                    elif is_threshold:
+                        print(
+                            f"  - expected failing tests and status=FAIL, got: "
+                            f"{res.summary}{format_threshold_suffix(tr_c)}"
+                        )
+                    else:
+                        print(
+                            f"  - expected {'all tests passed' if expected_code == 0 else 'failing tests'}, "
+                            f"got: {res.summary}"
+                        )
 
     return ok
 

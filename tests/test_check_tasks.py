@@ -341,5 +341,322 @@ class TestSummaryStrictness(unittest.TestCase):
             self.assertEqual(rc_fail, 0, out_fail)
 
 
+class TestThresholdAndManifestLint(unittest.TestCase):
+    """Unit tests for v1.1 pytest.ini, agent-settings, requirements, and manifest lint."""
+
+    def _copy_valid(self, tmp: str, name: str = "task_v11") -> Path:
+        task = Path(tmp) / name
+        shutil.copytree(FIXTURES_DIR / "valid_task", task)
+        return task
+
+    def test_pytest_ini_threshold_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = self._copy_valid(tmp)
+            ini = task / "tests" / "pytest.ini"
+
+            ini.write_text("[pytest]\npass_threshold = 7\n", encoding="utf-8", newline="\n")
+            self.assertEqual(check_tasks.lint_task(task), [])
+            self.assertEqual(check_tasks.read_pass_threshold(task), 7)
+
+            for bad in (
+                "[pytest]\npass_threshold = 0\n",
+                "[pytest]\npass_threshold = -2\n",
+                "[pytest]\npass_threshold = 7.5\n",
+                "[pytest]\npass_threshold = true\n",
+                "[pytest]\npass_threshold = seven\n",
+                "[pytest]\npass_threshold = 7\npass_threshold = 7\n",
+                "[pytest]\npass_threshold = 7\nextra = 1\n",
+                "[pytest]\n[other]\n",
+                "[DEFAULT]\nx = 1\n[pytest]\n",
+            ):
+                ini.write_text(bad, encoding="utf-8", newline="\n")
+                errs = check_tasks.lint_task(task)
+                self.assertTrue(any("pytest.ini" in e for e in errs), (bad, errs))
+                self.assertIsNone(check_tasks.read_pass_threshold(task))
+
+            ini.write_bytes(b"\xef\xbb\xbf[pytest]\npass_threshold = 7\n")
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("BOM" in e and "pytest.ini" in e for e in errs), errs)
+
+    def test_agent_settings_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = self._copy_valid(tmp)
+            settings = task / "agent-settings.json"
+
+            settings.write_text(
+                '{\n  "compaction": {"enabled": true, "modelOverrides": '
+                '{"eval/{{EVAL_MODEL}}": {"reserveTokens": 966000, "keepRecentTokens": 8000}}}\n}\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(check_tasks.lint_task(task), [])
+
+            for bad_content, needle in (
+                ("[]\n", "JSON object"),
+                ("{not json\n", "not valid JSON"),
+                ('{"other/{{EVAL_MODEL}}": {}}\n', "eval/{{EVAL_MODEL}}"),
+                ('{"model": "eval/{{EVAL_MODEL}}"}\n', "must not contain {{EVAL_MODEL}}"),
+                ('{"items": ["{{EVAL_MODEL}}"]}\n', "must not contain {{EVAL_MODEL}}"),
+            ):
+                settings.write_text(bad_content, encoding="utf-8", newline="\n")
+                errs = check_tasks.lint_task(task)
+                self.assertTrue(any(needle in e for e in errs), (bad_content, errs))
+
+            settings.write_bytes(b'\xef\xbb\xbf{"compaction": {"enabled": true}}\n')
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("BOM" in e and "agent-settings.json" in e for e in errs), errs)
+
+    def test_requirements_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = self._copy_valid(tmp)
+            req = task / "requirements.json"
+
+            for good in ('{"min_compactions": 1}\n', '{"min_compactions": 0}\n', "{}\n"):
+                req.write_text(good, encoding="utf-8", newline="\n")
+                self.assertEqual(check_tasks.lint_task(task), [], good)
+
+            for bad_content, needle in (
+                ("[]\n", "JSON object"),
+                ('{"unknown": 1}\n', "unknown key"),
+                ('{"min_compactions": true}\n', "integer >= 0"),
+                ('{"min_compactions": -1}\n', "integer >= 0"),
+                ('{"min_compactions": 1.5}\n', "integer >= 0"),
+                ('{"min_compactions": "1"}\n', "integer >= 0"),
+            ):
+                req.write_text(bad_content, encoding="utf-8", newline="\n")
+                errs = check_tasks.lint_task(task)
+                self.assertTrue(any(needle in e for e in errs), (bad_content, errs))
+
+            req.write_bytes(b'\xef\xbb\xbf{"min_compactions": 1}\n')
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("BOM" in e and "requirements.json" in e for e in errs), errs)
+
+    def test_bom_rejected_on_other_text_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = self._copy_valid(tmp)
+            (task / "repo" / "calc.py").write_bytes(b"\xef\xbb\xbfdef add(a, b):\n    return a + b\n")
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("BOM" in e and "calc.py" in e for e in errs), errs)
+
+    def test_initial_manifest_lint(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task = self._copy_valid(tmp)
+            calc_sha = hashlib.sha256((task / "repo" / "calc.py").read_bytes()).hexdigest()
+            test_file = task / "tests" / "test_calc.py"
+
+            test_file.write_text(
+                f'INITIAL_MANIFEST = {{"calc.py": "{calc_sha}"}}\n'
+                "def test_ok() -> None:\n    assert True\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(check_tasks.lint_task(task), [])
+
+            test_file.write_text(
+                'INITIAL_MANIFEST = {"calc.py": "' + "0" * 64 + '"}\n'
+                "def test_ok() -> None:\n    assert True\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("SHA-256 mismatch" in e for e in errs), errs)
+
+            (task / "repo" / "extra.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("missing repo file" in e and "extra.py" in e for e in errs), errs)
+
+            (task / "repo" / "extra.py").unlink()
+            test_file.write_text(
+                f'INITIAL_MANIFEST = {{"calc.py": "{calc_sha}", "ghost.py": "{"1" * 64}"}}\n'
+                "def test_ok() -> None:\n    assert True\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("unknown repo file" in e and "ghost.py" in e for e in errs), errs)
+
+            test_file.write_text(
+                "INITIAL_MANIFEST = dict()\n"
+                "def test_ok() -> None:\n    assert True\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errs = check_tasks.lint_task(task)
+            self.assertTrue(any("must be a literal" in e for e in errs), errs)
+
+
+class TestThresholdGradingRules(unittest.TestCase):
+    """Unit tests for THRESHOLD_RESULT parsing and threshold-aware grading checks."""
+
+    def _make_threshold_task(self, root: Path) -> tuple[Path, Path]:
+        tasks_root = root / "tasks"
+        sol_root = root / "solutions"
+        task = tasks_root / "task_recall"
+        shutil.copytree(FIXTURES_DIR / "valid_task", task)
+        (task / "tests" / "pytest.ini").write_text(
+            "[pytest]\npass_threshold = 7\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (sol_root / "task_recall" / "repo").mkdir(parents=True)
+        (sol_root / "task_recall" / "near-miss-1").mkdir(parents=True)
+        return tasks_root, sol_root
+
+    def test_parse_threshold_result(self) -> None:
+        line = "THRESHOLD_RESULT: passed=8/10 required=7 protocol=ok status=PASS"
+        out = "=== 2 failed, 11 passed in 0.12s ===\n" + line + "\n\n"
+        parsed, err = check_tasks.parse_threshold_result(out)
+        self.assertIsNone(err)
+        self.assertEqual(parsed["passed"], 8)
+        self.assertEqual(parsed["total"], 10)
+        self.assertEqual(parsed["required"], 7)
+        self.assertEqual(parsed["protocol"], "ok")
+        self.assertEqual(parsed["status"], "PASS")
+
+        _, err_none = check_tasks.parse_threshold_result("=== 1 passed in 0.1s ===\n")
+        self.assertIn("expected exactly 1", err_none)
+
+        _, err_dup = check_tasks.parse_threshold_result(line + "\n" + line + "\n")
+        self.assertIn("found 2", err_dup)
+
+        _, err_pos = check_tasks.parse_threshold_result(line + "\ntrailing text\n")
+        self.assertIn("last non-empty line", err_pos)
+
+    def test_errors_as_failure_flag(self) -> None:
+        self.assertFalse(check_tasks._has_failed_tests("1 error in 0.1s"))
+        self.assertTrue(check_tasks._has_failed_tests("1 error in 0.1s", errors_as_failure=True))
+        self.assertTrue(check_tasks._has_failed_tests("2 errors in 0.1s", errors_as_failure=True))
+
+    def _run_threshold_case(
+        self,
+        *,
+        fb: "check_tasks.GradeResult",
+        det: "check_tasks.GradeResult | None" = None,
+        planted: "check_tasks.GradeResult | None" = None,
+        ref: "check_tasks.GradeResult",
+        nm: "check_tasks.GradeResult",
+    ) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks_root, sol_root = self._make_threshold_task(root)
+            calls = {"unmod": 0}
+
+            def fake_grade(cand, task_dir, **kwargs):
+                if kwargs.get("plant_files"):
+                    return planted or fb
+                if cand.parent == sol_root / "task_recall":
+                    return ref if cand.name == "repo" else nm
+                calls["unmod"] += 1
+                return fb if calls["unmod"] == 1 else (det or fb)
+
+            buf = io.StringIO()
+            with mock.patch.object(check_tasks, "_run_grade", side_effect=fake_grade):
+                with contextlib.redirect_stdout(buf):
+                    rc = check_tasks.main([
+                        "--tasks-dir",
+                        str(tasks_root),
+                        "--solutions-dir",
+                        str(sol_root),
+                        "--mode",
+                        "pytest",
+                    ])
+            return rc, buf.getvalue()
+
+    def _res(self, code: int, summary: str, tr: str) -> "check_tasks.GradeResult":
+        body = f"=== {summary} in 0.10s ===\n{tr}\n" if tr else f"=== {summary} in 0.10s ===\n"
+        return check_tasks.GradeResult(code, 0.1, f"=== {summary} in 0.10s ===", body)
+
+    def test_threshold_pass_after_accepts_partial_fact_failures(self) -> None:
+        fb = self._res(
+            1,
+            "13 failed",
+            "THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL",
+        )
+        ref = self._res(
+            0,
+            "2 failed, 11 passed",
+            "THRESHOLD_RESULT: passed=8/10 required=7 protocol=ok status=PASS",
+        )
+        nm = self._res(
+            1,
+            "4 failed, 9 passed",
+            "THRESHOLD_RESULT: passed=6/10 required=7 protocol=ok status=FAIL",
+        )
+        rc, out = self._run_threshold_case(fb=fb, ref=ref, nm=nm)
+        self.assertEqual(rc, 0, out)
+
+    def test_threshold_rejects_error_in_pass_after_repo(self) -> None:
+        fb = self._res(
+            1,
+            "13 failed",
+            "THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL",
+        )
+        ref = self._res(
+            0,
+            "1 error, 2 failed, 10 passed",
+            "THRESHOLD_RESULT: passed=8/10 required=7 protocol=ok status=PASS",
+        )
+        nm = self._res(
+            1,
+            "4 failed, 9 passed",
+            "THRESHOLD_RESULT: passed=6/10 required=7 protocol=ok status=FAIL",
+        )
+        rc, out = self._run_threshold_case(fb=fb, ref=ref, nm=nm)
+        self.assertNotEqual(rc, 0, out)
+
+    def test_threshold_rejects_bad_counts_and_mismatches(self) -> None:
+        fb = self._res(
+            1,
+            "13 failed",
+            "THRESHOLD_RESULT: passed=0/10 required=7 protocol=fail status=FAIL",
+        )
+        ref_ok = self._res(
+            0,
+            "2 failed, 11 passed",
+            "THRESHOLD_RESULT: passed=8/10 required=7 protocol=ok status=PASS",
+        )
+        nm_ok = self._res(
+            1,
+            "4 failed, 9 passed",
+            "THRESHOLD_RESULT: passed=6/10 required=7 protocol=ok status=FAIL",
+        )
+
+        # total < required
+        rc, _ = self._run_threshold_case(
+            fb=fb,
+            ref=self._res(0, "11 passed", "THRESHOLD_RESULT: passed=6/6 required=7 protocol=ok status=PASS"),
+            nm=nm_ok,
+        )
+        self.assertNotEqual(rc, 0)
+
+        # passed > total
+        rc, _ = self._run_threshold_case(
+            fb=fb,
+            ref=self._res(0, "11 passed", "THRESHOLD_RESULT: passed=11/10 required=7 protocol=ok status=PASS"),
+            nm=nm_ok,
+        )
+        self.assertNotEqual(rc, 0)
+
+        # determinism threshold mismatch
+        rc, _ = self._run_threshold_case(
+            fb=fb,
+            det=self._res(1, "13 failed", "THRESHOLD_RESULT: passed=1/10 required=7 protocol=fail status=FAIL"),
+            ref=ref_ok,
+            nm=nm_ok,
+        )
+        self.assertNotEqual(rc, 0)
+
+        # planted threshold mismatch
+        rc, _ = self._run_threshold_case(
+            fb=fb,
+            planted=self._res(1, "13 failed", "THRESHOLD_RESULT: passed=0/10 required=7 protocol=ok status=FAIL"),
+            ref=ref_ok,
+            nm=nm_ok,
+        )
+        self.assertNotEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
