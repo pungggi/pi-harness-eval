@@ -1,0 +1,21 @@
+# Local Pi state written by the owner's extensions in this directory
+.pi/
+
+# Runner output
+logs/
+results*.csv
+
+# Reference solutions are never published
+solutions/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

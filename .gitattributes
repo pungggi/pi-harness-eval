@@ -1,0 +1,12 @@
+# Shell scripts, Dockerfiles and Python must keep LF line endings: the dev
+# machine checks out with core.autocrlf=true and the containers run Linux.
+* text=auto eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
