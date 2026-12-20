@@ -362,7 +362,7 @@ default limits, so an unknown id must fail here.
 
 Stub integration test (no API key, no model call): `tests/stub/Dockerfile`
 builds `pi-eval-stub` from the real image with a fake `pi` first on `PATH`.
-Fixture setups under `tests/fixtures/setups/` carry a `stub-mode` file
+Fixture setups under `tests/fixtures/setups/` (task fixtures of the runner under `tests/fixtures/stub_tasks/`, kept apart from the task-lint fixtures in `tests/fixtures/tasks/`) carry a `stub-mode` file
 (`fix`, `noop`, `hang`, `error`, `crash`, `cheat`, `assert`). The fake pi writes
 canned JSONL events, plants cheat files in `cheat` mode (the hidden tests must
 still fail) and, in `assert` mode, verifies from inside the container: the

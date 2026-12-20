@@ -15,7 +15,7 @@ from unittest import mock
 import eval_runner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FIXTURE_TASK = REPO_ROOT / "tests" / "fixtures" / "tasks" / "sample_bugfix"
+FIXTURE_TASK = REPO_ROOT / "tests" / "fixtures" / "stub_tasks" / "sample_bugfix"
 
 
 FAKE_DOCKER_SCRIPT = r'''#!/usr/bin/env python3
