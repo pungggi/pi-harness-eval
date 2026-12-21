@@ -1,0 +1,6 @@
+{
+  "defaultThinkingLevel": "medium",
+  "packages": [
+    "npm:@example/safe-tool@1.2.3"
+  ]
+}
