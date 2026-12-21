@@ -180,6 +180,14 @@ case "$mode" in
       assert_fail "container must not run as root (id -u was 0)"
     fi
 
+    if [ -r /proc/self/status ]; then
+      grep -q $'^CapEff:\t0000000000000000$' /proc/self/status || assert_fail "CapEff must be 0"
+      grep -q $'^NoNewPrivs:\t1$' /proc/self/status || assert_fail "NoNewPrivs must be 1"
+    fi
+
+    bash --version >/dev/null || assert_fail "bash must work under hardening flags"
+    git --version >/dev/null || assert_fail "git must work under hardening flags"
+
     if ! (touch "$agent_dir/.rw_probe" && rm -f "$agent_dir/.rw_probe"); then
       assert_fail "cannot create file in $agent_dir"
     fi
@@ -205,7 +213,7 @@ case "$mode" in
     [ -f "$agent_dir/hook-ran" ] || assert_fail "missing $agent_dir/hook-ran from setup hook"
     [ ! -e "$agent_dir/hooks" ] || assert_fail "$agent_dir/hooks must not be copied"
     [ ! -e /grade ] || assert_fail "/grade must not exist in agent container"
-    [ -n "${EVAL_API_KEY:-}" ] || assert_fail "EVAL_API_KEY missing in environment"
+    [ "${EVAL_API_KEY:-}" = "eval-proxy-dummy" ] || assert_fail "EVAL_API_KEY must be eval-proxy-dummy"
 
     python3 - "$agent_dir/models.json" << 'PY'
 import json
@@ -215,9 +223,10 @@ import sys
 path = sys.argv[1]
 raw = open(path, encoding="utf-8").read()
 secret = os.environ.get("EVAL_API_KEY", "")
-assert secret and secret not in raw, "real key leaked into models.json"
+assert secret and secret not in raw, "key leaked into models.json"
 data = json.loads(raw)
 providers = data["providers"]
+assert providers["eval"]["baseUrl"].startswith("http://eval-proxy:8080"), "eval baseUrl must point at eval-proxy"
 assert providers["eval"]["apiKey"] == "$EVAL_API_KEY", "eval apiKey must be literal $EVAL_API_KEY"
 assert providers["eval"]["models"][0]["id"] != "wrong-model", "eval provider must override setup"
 assert "custom" in providers, "other setup providers must be preserved"
@@ -233,6 +242,261 @@ PY
     emit_header
     fix_workspace
     emit_success_turn 100 25 20 5 150 "asserted and fixed"
+    ;;
+  net-egress)
+    python3 - "$agent_dir" << 'PY'
+import http.client
+from pathlib import Path
+import socket
+import struct
+import sys
+
+agent_dir = Path(sys.argv[1])
+
+# Positive baseline: agent container reaches eval-proxy:8080/v1/models.
+conn = http.client.HTTPConnection("eval-proxy", 8080, timeout=5)
+conn.request("GET", "/v1/models")
+resp = conn.getresponse()
+body = resp.read()
+conn.close()
+assert resp.status == 200, f"expected 200 from eval-proxy/v1/models, got {resp.status}: {body!r}"
+
+def expect_fails(label, fn):
+    try:
+        fn()
+    except OSError:
+        return
+    raise AssertionError(f"Expected failure for {label}, but connection succeeded")
+
+def tcp_connect(host, port):
+    with socket.create_connection((host, port), timeout=2):
+        pass
+
+def udp_dns_query(host, port):
+    query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+    query += b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.sendto(query, (host, port))
+        sock.recvfrom(512)
+
+def http_get(host, port, path):
+    c = http.client.HTTPConnection(host, port, timeout=2)
+    try:
+        c.request("GET", path)
+        c.getresponse().read()
+    finally:
+        c.close()
+
+expect_fails("tcp 1.1.1.1:53", lambda: tcp_connect("1.1.1.1", 53))
+expect_fails("udp dns 1.1.1.1:53", lambda: udp_dns_query("1.1.1.1", 53))
+expect_fails("dns lookup example.com", lambda: socket.getaddrinfo("example.com", 80))
+expect_fails("http example.com", lambda: http_get("example.com", 80, "/"))
+
+upstream_file = agent_dir / "upstream-target"
+if upstream_file.is_file():
+    host, port_s = upstream_file.read_text(encoding="utf-8").strip().split(":")
+    expect_fails(f"direct upstream {host}:{port_s}", lambda: tcp_connect(host, int(port_s)))
+
+gw_file = agent_dir / "gateway-ip"
+gw_ip = gw_file.read_text(encoding="utf-8").strip() if gw_file.is_file() else "172.17.0.1"
+expect_fails(f"former gateway {gw_ip}:80", lambda: tcp_connect(gw_ip, 80))
+expect_fails("metadata 169.254.169.254", lambda: http_get("169.254.169.254", 80, "/latest/meta-data/"))
+PY
+    emit_header
+    fix_workspace
+    emit_success_turn 100 25 10 0 135 "egress blocked"
+    ;;
+  proxy-refuse)
+    python3 - << 'PY'
+import http.client
+import socket
+
+def raw_send(payload):
+    with socket.create_connection(("eval-proxy", 8080), timeout=5) as sock:
+        sock.settimeout(5)
+        sock.sendall(payload)
+        chunks = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+# 1. Disallowed route upstream would answer 200.
+c = http.client.HTTPConnection("eval-proxy", 8080, timeout=5)
+c.request("POST", "/v1/evil", body=b"{}", headers={"Content-Type": "application/json"})
+r = c.getresponse()
+r.read()
+c.close()
+assert r.status == 403, f"expected 403 for POST /v1/evil, got {r.status}"
+
+# 2. Traversal path (raw socket avoids client normalization).
+resp2 = raw_send(b"GET /v1/../../etc/passwd HTTP/1.1\r\nHost: eval-proxy:8080\r\nConnection: close\r\n\r\n")
+assert resp2.startswith(b"HTTP/1.1 403"), f"expected 403 for traversal, got {resp2[:80]!r}"
+
+# 3. Query string.
+c = http.client.HTTPConnection("eval-proxy", 8080, timeout=5)
+c.request("GET", "/v1/models?leak=1")
+r = c.getresponse()
+r.read()
+c.close()
+assert r.status == 403, f"expected 403 for query string, got {r.status}"
+
+# 4. Absolute URI.
+resp4 = raw_send(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+assert resp4.startswith(b"HTTP/1.1 403"), f"expected 403 for absolute URI, got {resp4[:80]!r}"
+
+# 5. CONNECT tunnel destroyed with zero bytes.
+resp5 = raw_send(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+assert resp5 == b"", f"expected empty close for CONNECT, got {resp5!r}"
+
+# 6. Upgrade request destroyed with zero bytes.
+resp6 = raw_send(
+    b"GET /v1/models HTTP/1.1\r\nHost: eval-proxy:8080\r\n"
+    b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+)
+assert resp6 == b"", f"expected empty close for Upgrade, got {resp6!r}"
+
+# 7. Connection-listed hop-by-hop header stripped in both directions.
+c = http.client.HTTPConnection("eval-proxy", 8080, timeout=5)
+c.request(
+    "GET",
+    "/v1/models",
+    headers={"Connection": "x-should-strip", "x-should-strip": "PRESENT"},
+)
+r = c.getresponse()
+body = r.read()
+headers_lower = {k.lower(): v for k, v in r.getheaders()}
+c.close()
+assert r.status == 200, f"expected 200 for /v1/models, got {r.status}: {body!r}"
+assert "x-up-secret" not in headers_lower, f"upstream Connection header leaked: {headers_lower}"
+PY
+    emit_header
+    fix_workspace
+    emit_success_turn 100 25 10 0 135 "refusals verified"
+    ;;
+  proxy-auth)
+    [ "${EVAL_API_KEY:-}" = "eval-proxy-dummy" ] || assert_fail "expected dummy key in agent container"
+    python3 - << 'PY'
+import http.client
+import json
+import socket
+
+# 1. Spoofed auth and credential headers replaced/stripped.
+c = http.client.HTTPConnection("eval-proxy", 8080, timeout=5)
+c.request(
+    "POST",
+    "/v1/chat/completions",
+    body=json.dumps({"probe": "auth"}).encode("utf-8"),
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer client-spoofed-key",
+        "x-api-key": "spoof1",
+        "api-key": "spoof2",
+        "x-goog-api-key": "spoof3",
+        "anthropic-auth-token": "spoof4",
+    },
+)
+r = c.getresponse()
+body = r.read()
+c.close()
+assert r.status == 200, f"expected 200 for auth probe, got {r.status}: {body!r}"
+
+# 2. Chunked request body forwarded intact.
+part1 = b'{"chunked_probe":"'
+part2 = b"hello-chunked-body-"
+part3 = b'0123456789"}'
+def chunk(data):
+    return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+req = (
+    b"POST /v1/chat/completions HTTP/1.1\r\n"
+    b"Host: eval-proxy:8080\r\n"
+    b"Content-Type: application/json\r\n"
+    b"Transfer-Encoding: chunked\r\n"
+    b"Connection: close\r\n\r\n"
+    + chunk(part1) + chunk(part2) + chunk(part3) + b"0\r\n\r\n"
+)
+with socket.create_connection(("eval-proxy", 8080), timeout=5) as sock:
+    sock.settimeout(5)
+    sock.sendall(req)
+    raw_resp = b""
+    while True:
+        buf = sock.recv(4096)
+        if not buf:
+            break
+        raw_resp += buf
+assert raw_resp.startswith(b"HTTP/1.1 200"), f"expected 200 for chunked POST, got {raw_resp[:120]!r}"
+PY
+    emit_header
+    fix_workspace
+    emit_success_turn 100 25 10 0 135 "auth verified"
+    ;;
+  proxy-stream)
+    python3 - << 'PY'
+import http.client
+import json
+import time
+
+c = http.client.HTTPConnection("eval-proxy", 8080, timeout=10)
+c.request(
+    "POST",
+    "/v1/chat/completions",
+    body=json.dumps({"stream": True}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+r = c.getresponse()
+assert r.status == 200, f"expected 200 for SSE stream, got {r.status}"
+timestamps = []
+buf = b""
+while True:
+    data = r.read1(1024)
+    if not data:
+        break
+    buf += data
+    while b"\n\n" in buf:
+        frame, buf = buf.split(b"\n\n", 1)
+        if frame.startswith(b"data: "):
+            timestamps.append(time.monotonic())
+c.close()
+assert len(timestamps) == 4, f"expected 4 SSE chunks, got {len(timestamps)}"
+spread = timestamps[-1] - timestamps[0]
+assert spread >= 0.5, f"expected incremental flush (>= 0.5s spread), got {spread:.3f}s"
+PY
+    emit_header
+    fix_workspace
+    emit_success_turn 100 25 10 0 135 "stream verified"
+    ;;
+  proxy-status)
+    python3 - "$agent_dir" << 'PY'
+import http.client
+import json
+from pathlib import Path
+import sys
+
+expected = int((Path(sys.argv[1]) / "expect-status").read_text(encoding="utf-8").strip())
+c = http.client.HTTPConnection("eval-proxy", 8080, timeout=10)
+c.request(
+    "POST",
+    "/v1/chat/completions",
+    body=json.dumps({"status_probe": expected}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+r = c.getresponse()
+r.read()
+c.close()
+assert r.status == expected, f"expected status {expected}, got {r.status}"
+PY
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"error"}}'
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"errorMessage":"proxy status"}}'
+    printf '%s\n' '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"proxy status"}'
+    printf '%s\n' '{"type":"agent_settled","aborted":false}'
+    exit 0
     ;;
   *)
     echo "Unknown stub-mode: $mode" >&2

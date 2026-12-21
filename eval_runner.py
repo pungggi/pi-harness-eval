@@ -307,9 +307,14 @@ def parse_upstream_url(raw: str) -> UpstreamUrl:
     text = raw.strip()
     if not text:
         raise ConfigError("EVAL_BASE_URL must not be empty")
-    if "?" in text or "#" in text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if (
+        "?" in text
+        or "#" in text
+        or "\\" in text
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    ):
         raise ConfigError(
-            "EVAL_BASE_URL must not contain query strings, fragments, or control characters"
+            "EVAL_BASE_URL must not contain query strings, fragments, backslashes, or control characters"
         )
     parsed = urlsplit(text)
     if parsed.scheme not in ("http", "https"):

@@ -75,6 +75,21 @@ class DockerSetupReportTests(unittest.TestCase):
             self.assertEqual(custom["skills"], 1)
             self.assertEqual(custom["skills_source"], "prompt")
 
+            leftover_c = subprocess.run(
+                ["docker", "ps", "-a", "--filter", "name=pi-eval-", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(leftover_c.stdout.strip(), "", f"Leftover containers: {leftover_c.stdout}")
+            leftover_n = subprocess.run(
+                ["docker", "network", "ls", "--filter", "name=pi-eval-net-", "--format", "{{.Name}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(leftover_n.stdout.strip(), "", f"Leftover networks: {leftover_n.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()
