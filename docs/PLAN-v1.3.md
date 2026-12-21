@@ -46,7 +46,7 @@ thinking level of the model, and grading a `budget` row.
 3. An independent read-only review examines `v1.3`; findings are fixed there
    and a second review pass confirms them.
 4. A real run covers all tasks with one pass at list price. The slot is
-   proposed to the coordinator before the run. The gate is the amended gate of
+   proposed to the maintainer before the run. The gate is the amended gate of
    D30: no row with status `error` or `invalid`, at least one row `passed`,
    and clean harness evidence. A `timeout` row is a measured outcome.
 5. Only then `v1.3` is fast-forwarded to `main` with the dated `CHANGELOG.md`
@@ -121,7 +121,7 @@ thinking level of the model, and grading a `budget` row.
 - **Nothing new in the log.** No bodies and no headers, as before; the path is
   sanitized and capped as today.
 - **Scope guard.** This is a change of a few lines of code. If it grows beyond
-  that, it goes to the backlog and the coordinator is told.
+  that, it goes to the backlog and the maintainer is told.
 
 ## 5. Definition of Done for 0.4.0
 

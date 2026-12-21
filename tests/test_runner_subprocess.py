@@ -666,6 +666,7 @@ class RunnerSubprocessTests(unittest.TestCase):
                             "EVAL_API_KEY": "dummy-secret",
                             "FAKE_DOCKER_MODE": agent_mode,
                             "FAKE_DOCKER_GRADE_MODE": grade_mode,
+                            "FAKE_DOCKER_LOG": str(case_dir / "docker_calls.log"),
                         },
                     )
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -675,6 +676,11 @@ class RunnerSubprocessTests(unittest.TestCase):
                     self.assertFalse(rows[0].passed)
                     self.assertIsNone(rows[0].lines_added)
                     self.assertIs(rows[0].correct_at_timeout, expected_cat)
+                    docker_calls = [
+                        json.loads(line)["args"]
+                        for line in (case_dir / "docker_calls.log").read_text(encoding="utf-8").splitlines()
+                    ]
+                    self.assertEqual(len([c for c in docker_calls if "/grade/test_hidden.sh" in c]), 1)
                     if expected_note is not None:
                         grade_log = (case_dir / "logs" / "stock-pi" / "sample_bugfix_pass1.grade.log").read_text(encoding="utf-8")
                         self.assertIn(expected_note, grade_log)
@@ -1476,6 +1482,71 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertIn("--cap-drop=ALL", pf_calls[0]["args"])
             self.assertIn("--security-opt=no-new-privileges", pf_calls[0]["args"])
             self.assertEqual(pf_calls[0]["eval_api_key"], eval_runner.DUMMY_API_KEY)
+
+    def test_thinking_mode_with_models_template_is_validated_early(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            template_dir = root / "templates"
+            template_dir.mkdir()
+
+            def write_template(name: str, models: list) -> Path:
+                path = template_dir / name
+                path.write_text(
+                    json.dumps(
+                        {
+                            "providers": {
+                                "eval": {
+                                    "baseUrl": "{{EVAL_BASE_URL}}",
+                                    "api": "openai-completions",
+                                    "apiKey": "{{EVAL_API_KEY}}",
+                                    "models": models,
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return path
+
+            bad_type = write_template(
+                "bad_type.json", [{"id": "{{EVAL_MODEL}}", "samplingParams": "bad"}]
+            )
+            no_entry = write_template("no_entry.json", [{"id": "another-model"}])
+            for label, template in (("bad_type", bad_type), ("no_entry", no_entry)):
+                with self.subTest(case=label):
+                    for mode in ("enabled", "disabled"):
+                        proc = self._run_cli(
+                            [
+                                "--dry-run",
+                                "--models-template",
+                                str(template),
+                                "--thinking-mode",
+                                mode,
+                                "--setups-dir",
+                                str(setups_dir),
+                                "--tasks-dir",
+                                str(tasks_dir),
+                            ],
+                            root,
+                        )
+                        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                        self.assertIn("eval model entry" if label == "no_entry" else "samplingParams", proc.stderr)
+
+            # Without the flag the template is not touched by the thinking mode.
+            plain = self._run_cli(
+                [
+                    "--dry-run",
+                    "--models-template",
+                    str(no_entry),
+                    "--setups-dir",
+                    str(setups_dir),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                ],
+                root,
+            )
+            self.assertEqual(plain.returncode, 0, plain.stderr)
 
     def test_thinking_mode_dry_run_logs_csv_and_staged_models_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

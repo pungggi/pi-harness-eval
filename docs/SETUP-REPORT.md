@@ -25,6 +25,9 @@ request body emitted by `pi` inside the runner image and records:
   `skills/*/SKILL.md` in the agent directory after the setup hook (`agent_dir`).
 - **`packages`**: The `packages` list read from `settings.json` after the setup
   hook runs.
+- **`thinking` and `reasoning_effort`**: What the first request carried, each
+  only when present. With `--thinking-mode enabled` or `disabled` the table's
+  `Thinking` column shows that value, otherwise `-`.
 
 ## How it works without a model call
 
@@ -36,8 +39,9 @@ in capture mode on that network, and launches the probe container on the same
 network against a fresh empty `/workspace`.
 
 The proxy is never attached to the default bridge, so nothing on that network
-can reach the internet or the host. It reads the first request, writes only the
-system messages and the tool schemas to `request.json` in a temporary capture
+can reach the internet or the host. It reads the first request, writes the
+system messages and the tool schemas (plus the request's `thinking` object and
+`reasoning_effort` value when they are present) to `request.json` in a temporary capture
 directory, and answers with HTTP `400` and a JSON error so no completion is ever
 served. As soon as the capture file exists, the runner kills the probe container
 by name (hard timeout: 60 seconds).
@@ -52,8 +56,10 @@ by name (hard timeout: 60 seconds).
   without a bridge attachment, so a setup can reach neither the internet nor
   host loopback services during a report. This replaces the `--network host`
   probe that earlier versions used on Linux.
-- **Headers discarded**: The proxy stores only the `messages` entries with the
-  system role and the `tools` array. Request headers are never written to the
+- **Headers discarded**: The proxy stores the `messages` entries with the
+  system role, the `tools` array, and (when present) the `thinking` object and
+  the `reasoning_effort` value; nothing else of the body. Request headers are
+  never written to the
   capture file, to `--report-json`, or to a log.
 - **Hardened containers**: The probe and the proxy run with `--cap-drop=ALL`,
   `--security-opt=no-new-privileges`, and a PID limit; the proxy's root

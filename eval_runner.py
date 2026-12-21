@@ -738,17 +738,23 @@ def _apply_thinking_mode(
         raise ConfigError(
             f"--thinking-mode must be one of {', '.join(THINKING_MODES)}, got {thinking_mode!r}"
         )
+    missing = (
+        f"--thinking-mode needs an eval model entry with id {model_id!r} "
+        "in the eval provider of the models document"
+    )
     providers = eval_doc.get("providers")
     if not isinstance(providers, dict):
-        return
+        raise ConfigError(missing)
     eval_provider = providers.get("eval")
     if not isinstance(eval_provider, dict):
-        return
+        raise ConfigError(missing)
     models = eval_provider.get("models")
     if not isinstance(models, list):
-        return
+        raise ConfigError(missing)
+    matched = False
     for entry in models:
         if isinstance(entry, dict) and entry.get("id") == model_id:
+            matched = True
             existing = entry.get("samplingParams")
             if existing is None:
                 merged_params: dict[str, Any] = {}
@@ -760,6 +766,8 @@ def _apply_thinking_mode(
                 )
             merged_params["thinking"] = {"type": thinking_mode}
             entry["samplingParams"] = merged_params
+    if not matched:
+        raise ConfigError(missing)
 
 
 def build_eval_models_doc(
@@ -812,7 +820,10 @@ def build_eval_models_doc(
 
 
 def load_models_template(
-    template_path: Path, base_url: str, model_id: str
+    template_path: Path,
+    base_url: str,
+    model_id: str,
+    thinking_mode: Optional[str] = None,
 ) -> dict[str, Any]:
     """Load and validate a --models-template file with placeholder substitution."""
     if not template_path.is_file():
@@ -829,6 +840,7 @@ def load_models_template(
         raise ConfigError(
             f"Models template {template_path} must define a 'providers.eval' object"
         )
+    _apply_thinking_mode(rendered, model_id, thinking_mode)
     return rendered
 
 
@@ -841,7 +853,7 @@ def generate_models_json(
 ) -> dict[str, Any]:
     """Generate final models.json content where the eval provider always wins."""
     if template_path is not None:
-        eval_doc = load_models_template(template_path, base_url, model_id)
+        eval_doc = load_models_template(template_path, base_url, model_id, thinking_mode)
     else:
         eval_doc = build_eval_models_doc(base_url, model_id)
     _apply_thinking_mode(eval_doc, model_id, thinking_mode)
@@ -3179,7 +3191,7 @@ def run_dry_run(
     """Validate configuration and print the execution plan without running Docker."""
     upstream = parse_upstream_url(base_url)
     if template_path is not None:
-        load_models_template(template_path, upstream.proxy_base_url, model_id)
+        load_models_template(template_path, upstream.proxy_base_url, model_id, thinking_mode)
     for setup in dict.fromkeys(spec.setup for spec in plan):
         validate_setup(setups_dir / setup)
     prompts: dict[str, str] = {}
@@ -3877,7 +3889,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             setups = discover_setups(args.setups_dir, setup_filter)
             upstream = parse_upstream_url(base_url)
             if args.models_template is not None:
-                load_models_template(args.models_template, upstream.proxy_base_url, model_id)
+                load_models_template(
+                    args.models_template, upstream.proxy_base_url, model_id, args.thinking_mode
+                )
             tracker = ActiveContainerTracker()
             prev_sigterm = None
             if hasattr(signal, "SIGTERM"):
@@ -3959,7 +3973,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
         if args.models_template is not None:
-            load_models_template(args.models_template, upstream.proxy_base_url, model_id)
+            load_models_template(
+                args.models_template, upstream.proxy_base_url, model_id, args.thinking_mode
+            )
         for setup in setups:
             validate_setup(args.setups_dir / setup)
         for task in tasks:

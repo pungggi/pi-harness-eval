@@ -98,6 +98,7 @@ class DockerSetupReportTests(unittest.TestCase):
             for label, extra_args, expected_cell, expected_thinking in (
                 ("default", [], "| - |", None),
                 ("enabled", ["--thinking-mode", "enabled"], "| enabled |", {"type": "enabled"}),
+                ("disabled", ["--thinking-mode", "disabled"], "| disabled |", {"type": "disabled"}),
             ):
                 with self.subTest(thinking_mode=label):
                     report_json = Path(tmp) / f"report_{label}.json"
