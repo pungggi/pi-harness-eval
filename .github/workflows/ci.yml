@@ -52,6 +52,33 @@ jobs:
         env:
           PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
         run: python scripts/check_tasks.py --mode local
+      - name: Scan stock-pi setup
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+        run: python scripts/scan_setup.py setups/stock-pi
+      # Windows checkouts default to core.symlinks=false, which turns the
+      # malicious fixture symlink into a plain file and leaves the
+      # LAYOUT_SYMLINK allow-list entry stale. Unit tests cover symlinks
+      # across all platforms.
+      - name: Scan malicious fixture (expect exit 1)
+        if: runner.os != 'Windows'
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+        shell: bash
+        run: |
+          set +e
+          python scripts/scan_setup.py tests/fixtures/scan/malicious
+          status=$?
+          set -e
+          if [ "$status" -ne 1 ]; then
+            echo "Expected exit code 1 on malicious fixture, got $status"
+            exit 1
+          fi
+      - name: Scan malicious fixture with sample allow-list
+        if: runner.os != 'Windows'
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+        run: python scripts/scan_setup.py tests/fixtures/scan/malicious --allow-list tests/fixtures/scan/allowlist.json
 
   docker:
     timeout-minutes: 20
