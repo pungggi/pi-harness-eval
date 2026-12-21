@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import dataclass
+import difflib
 import ipaddress
 import json
 import math
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,11 +75,17 @@ CSV_COLUMNS = [
     "model",
     "pi_version",
     "compactions",
+    "lines_added",
+    "lines_deleted",
+    "files_changed",
+    "tests_touched",
 ]
+CSV_COLUMNS_16 = CSV_COLUMNS[:16]
 CSV_COLUMNS_15 = CSV_COLUMNS[:15]
 CSV_COLUMNS_13 = CSV_COLUMNS[:13]
 CSV_COLUMNS_11 = CSV_COLUMNS[:11]
 LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
+DIFF_IGNORED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".git"})
 
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
 VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
@@ -127,6 +135,20 @@ class ResultRow:
     model: str = ""
     pi_version: str = ""
     compactions: int = 0
+    lines_added: Optional[int] = None
+    lines_deleted: Optional[int] = None
+    files_changed: Optional[int] = None
+    tests_touched: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class DiffMetrics:
+    """Line and file diff statistics between pristine repo and final workspace."""
+
+    lines_added: int
+    lines_deleted: int
+    files_changed: int
+    tests_touched: bool
 
 
 @dataclass(frozen=True)
@@ -797,8 +819,112 @@ def build_plan(setups: list[str], tasks: list[str], passes: int) -> list[RunSpec
     return plan
 
 
+def _collect_workspace_entries(root: Path) -> dict[str, tuple[str, Any]]:
+    """Collect relative POSIX paths to ('symlink', target) or ('file', Path)."""
+    entries: dict[str, tuple[str, Any]] = {}
+    if not root.is_dir():
+        return entries
+
+    def _walk(current: Path, rel_prefix: str) -> None:
+        with os.scandir(current) as it:
+            for item in sorted(it, key=lambda e: e.name):
+                name = item.name
+                rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                if item.is_symlink():
+                    entries[rel_path] = ("symlink", os.readlink(item.path))
+                elif item.is_dir(follow_symlinks=False):
+                    if name in DIFF_IGNORED_DIRS:
+                        continue
+                    _walk(Path(item.path), rel_path)
+                else:
+                    if name.endswith(".pyc"):
+                        continue
+                    st = item.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        entries[rel_path] = ("file", Path(item.path))
+
+    _walk(root, "")
+    return entries
+
+
+def _decode_text_lines(raw: bytes) -> Optional[list[str]]:
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return None
+
+
+def compute_diff_metrics(pristine_dir: Path, workspace_dir: Path) -> DiffMetrics:
+    """Compute stdlib-only diff metrics without invoking git or following symlinks."""
+    old_entries = _collect_workspace_entries(pristine_dir)
+    new_entries = _collect_workspace_entries(workspace_dir)
+
+    lines_added = 0
+    lines_deleted = 0
+    files_changed = 0
+    tests_touched = False
+
+    for rel_path in sorted(set(old_entries) | set(new_entries)):
+        old_item = old_entries.get(rel_path)
+        new_item = new_entries.get(rel_path)
+
+        if old_item is not None and new_item is not None:
+            old_kind, old_val = old_item
+            new_kind, new_val = new_item
+            if old_kind == "symlink" and new_kind == "symlink":
+                if old_val == new_val:
+                    continue
+                files_changed += 1
+            elif old_kind == "file" and new_kind == "file":
+                old_bytes = old_val.read_bytes()
+                new_bytes = new_val.read_bytes()
+                if old_bytes == new_bytes:
+                    continue
+                files_changed += 1
+                old_lines = _decode_text_lines(old_bytes)
+                new_lines = _decode_text_lines(new_bytes)
+                if old_lines is not None and new_lines is not None:
+                    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                        if tag == "insert":
+                            lines_added += j2 - j1
+                        elif tag == "delete":
+                            lines_deleted += i2 - i1
+                        elif tag == "replace":
+                            lines_added += j2 - j1
+                            lines_deleted += i2 - i1
+            else:
+                files_changed += 1
+        elif new_item is not None:
+            files_changed += 1
+            new_kind, new_val = new_item
+            if new_kind == "file":
+                new_lines = _decode_text_lines(new_val.read_bytes())
+                if new_lines is not None:
+                    lines_added += len(new_lines)
+        elif old_item is not None:
+            files_changed += 1
+            old_kind, old_val = old_item
+            if old_kind == "file":
+                old_lines = _decode_text_lines(old_val.read_bytes())
+                if old_lines is not None:
+                    lines_deleted += len(old_lines)
+
+        if rel_path.startswith("tests/"):
+            tests_touched = True
+
+    return DiffMetrics(
+        lines_added=lines_added,
+        lines_deleted=lines_deleted,
+        files_changed=files_changed,
+        tests_touched=tests_touched,
+    )
+
+
 def _parse_csv_row(fields: list[str]) -> ResultRow:
-    if len(fields) not in (8, 11, 13, 15, 16):
+    if len(fields) not in (8, 11, 13, 15, 16, 20):
         raise ValueError(f"Unexpected column count {len(fields)}")
 
     setup = fields[0]
@@ -854,7 +980,30 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
 
     model = fields[13] if len(fields) >= 15 else ""
     pi_version = fields[14] if len(fields) >= 15 else ""
-    compactions = int(fields[15]) if len(fields) == 16 else 0
+    compactions = int(fields[15]) if len(fields) >= 16 else 0
+
+    lines_added: Optional[int] = None
+    lines_deleted: Optional[int] = None
+    files_changed: Optional[int] = None
+    tests_touched: Optional[bool] = None
+    if len(fields) == 20:
+        diff_raw = [fields[16].strip(), fields[17].strip(), fields[18].strip(), fields[19].strip()]
+        if all(part == "" for part in diff_raw):
+            pass
+        elif any(part == "" for part in diff_raw):
+            raise ValueError(
+                "lines_added, lines_deleted, files_changed, and tests_touched must all be empty or all set"
+            )
+        else:
+            lines_added = int(diff_raw[0])
+            lines_deleted = int(diff_raw[1])
+            files_changed = int(diff_raw[2])
+            if lines_added < 0 or lines_deleted < 0 or files_changed < 0:
+                raise ValueError("diff counts must be non-negative integers")
+            tt_raw = diff_raw[3].lower()
+            if tt_raw not in ("true", "false"):
+                raise ValueError(f"Invalid tests_touched value: {diff_raw[3]}")
+            tests_touched = tt_raw == "true"
 
     return ResultRow(
         setup=setup,
@@ -873,6 +1022,10 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         model=model,
         pi_version=pi_version,
         compactions=compactions,
+        lines_added=lines_added,
+        lines_deleted=lines_deleted,
+        files_changed=files_changed,
+        tests_touched=tests_touched,
     )
 
 
@@ -901,6 +1054,7 @@ def _read_results_with_status(
     first_row = parsed_csv[0]
     if first_row in (
         CSV_COLUMNS,
+        CSV_COLUMNS_16,
         CSV_COLUMNS_15,
         CSV_COLUMNS_13,
         CSV_COLUMNS_11,
@@ -958,6 +1112,10 @@ def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
         scrub_secret(row.model, secret),
         scrub_secret(row.pi_version, secret),
         str(row.compactions),
+        "" if row.lines_added is None else str(row.lines_added),
+        "" if row.lines_deleted is None else str(row.lines_deleted),
+        "" if row.files_changed is None else str(row.files_changed),
+        "" if row.tests_touched is None else ("true" if row.tests_touched else "false"),
     ]
 
 
@@ -2523,6 +2681,7 @@ def execute_single_run(
             )
 
         try:
+            diff_metrics = compute_diff_metrics(task_dir / "repo", workspace_dir)
             grade_dir.mkdir(parents=True, exist_ok=True)
             shutil.copytree(workspace_dir, grade_dir / "repo", symlinks=True)
             shutil.copytree(task_dir / "tests", grade_dir / "tests", symlinks=True)
@@ -2586,6 +2745,7 @@ def execute_single_run(
                 gf.write(f"\n[eval_runner] Grading timed out after {grade_timeout_sec}s\n")
 
         final_status = classify_grade_outcome(grade_timed_out, grade_rc)
+        is_error = final_status == "error"
         return ResultRow(
             setup=spec.setup,
             task=spec.task,
@@ -2603,6 +2763,10 @@ def execute_single_run(
             model=model_id,
             pi_version=pi_version,
             compactions=usage.compactions,
+            lines_added=None if is_error else diff_metrics.lines_added,
+            lines_deleted=None if is_error else diff_metrics.lines_deleted,
+            files_changed=None if is_error else diff_metrics.files_changed,
+            tests_touched=None if is_error else diff_metrics.tests_touched,
         )
     finally:
         if keep_workdirs:
