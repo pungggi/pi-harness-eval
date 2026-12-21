@@ -203,7 +203,7 @@ In `docker/eval-proxy.mjs`, extract the method sanitizer from `logAccess`
 `logStart(method, reqPath)`, and call `logStart(method, normalizedPath)` inside
 `server` (`docker/eval-proxy.mjs:445`) right **after** `isForbiddenTarget`
 (`docker/eval-proxy.mjs:199`) and `ALLOWED_ROUTES.has(routeKey)`
-(`docker/eval-proxy.mjs:438`). This skips synchronous `403` rejections and matches
+(`docker/eval-proxy.mjs:471`). This skips synchronous `403` rejections and matches
 `normalizedPath` on the completion line. Both lines reuse `sanitizeLogPath`
 (`docker/eval-proxy.mjs:158`) with `MAX_LOG_PATH_LEN` (`docker/eval-proxy.mjs:13`),
 with no headers or bodies:
