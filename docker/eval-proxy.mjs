@@ -39,6 +39,7 @@ const CREDENTIAL_HEADERS = new Set([
 
 const STRIP_REQ_ONLY = new Set(["host", ...CREDENTIAL_HEADERS]);
 const STRIP_RES_ONLY = new Set(CREDENTIAL_HEADERS);
+const CLOSE_ON_ERROR_STATUS = new Set([403, 413, 502, 504]);
 
 function parsePort(raw) {
   const text = (raw ?? String(DEFAULT_PORT)).trim();
@@ -170,17 +171,28 @@ function logAccess(method, reqPath, status, startMs, bytesOut) {
   );
 }
 
-function sendJson(res, status, obj, method, reqPath, startMs, logOnce) {
+function sendJson(res, status, obj, method, reqPath, startMs, logOnce, onFlushed = null) {
   if (res.headersSent || res.writableEnded || res.destroyed) {
     logOnce(status, 0);
+    if (onFlushed) {
+      onFlushed();
+    }
     return;
   }
   const body = Buffer.from(JSON.stringify(obj));
-  res.writeHead(status, {
+  const headers = {
     "Content-Type": "application/json",
     "Content-Length": String(body.length),
-  });
-  res.end(body);
+  };
+  if (CLOSE_ON_ERROR_STATUS.has(status)) {
+    headers["Connection"] = "close";
+  }
+  res.writeHead(status, headers);
+  if (onFlushed) {
+    res.end(body, onFlushed);
+  } else {
+    res.end(body);
+  }
   logOnce(status, body.length);
 }
 
@@ -229,7 +241,6 @@ function writeCaptureAtomically(parsed) {
 function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPath, startMs, logOnce) {
   const chunks = [];
   let totalBytes = 0;
-  let tooLarge = false;
   let finished = false;
 
   const respondTooLarge = () => {
@@ -238,6 +249,7 @@ function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPa
     }
     finished = true;
     chunks.length = 0;
+    req.pause();
     sendJson(
       res,
       413,
@@ -246,22 +258,27 @@ function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPa
       normalizedPath,
       startMs,
       logOnce,
+      () => {
+        if (!req.destroyed) {
+          req.destroy();
+        }
+      },
     );
   };
 
   req.on("data", (chunk) => {
-    totalBytes += chunk.length;
-    if (totalBytes > MAX_CAPTURE_BYTES) {
-      tooLarge = true;
-      chunks.length = 0;
+    if (finished) {
       return;
     }
-    if (!tooLarge) {
-      chunks.push(chunk);
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_CAPTURE_BYTES) {
+      respondTooLarge();
+      return;
     }
+    chunks.push(chunk);
   });
   req.on("error", () => {
-    if (!res.writableEnded) {
+    if (!finished && !res.writableEnded) {
       res.destroy();
     }
     logOnce(400, 0);
@@ -270,10 +287,6 @@ function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPa
     req.destroy();
   });
   req.on("end", () => {
-    if (tooLarge) {
-      respondTooLarge();
-      return;
-    }
     if (finished) {
       return;
     }
@@ -455,13 +468,13 @@ const server = http.createServer((req, res) => {
   const normalizedPath = rawUrl.replace(/\/+$/, "") || "/";
   const routeKey = `${method} ${normalizedPath}`;
 
-  if (MODE === "capture") {
-    handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPath, startMs, logOnce);
+  if (!ALLOWED_ROUTES.has(routeKey)) {
+    sendJson(res, 403, { error: "path not allowed" }, method, normalizedPath, startMs, logOnce);
     return;
   }
 
-  if (!ALLOWED_ROUTES.has(routeKey)) {
-    sendJson(res, 403, { error: "path not allowed" }, method, normalizedPath, startMs, logOnce);
+  if (MODE === "capture") {
+    handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPath, startMs, logOnce);
     return;
   }
 
