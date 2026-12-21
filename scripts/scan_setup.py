@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import sys
 from typing import Any
 
@@ -88,6 +89,7 @@ ALLOWED_ALLOWLIST_KEYS: frozenset[str] = frozenset({
     "sha256",
     "reason",
 })
+DEFAULT_ALLOWLIST_FILENAME = ".scan-allowlist.json"
 _IS_JUNCTION = getattr(os.path, "isjunction", None)
 
 
@@ -186,6 +188,7 @@ JS_TS_RULES: tuple[RegexRule, ...] = (
         "high",
         re.compile(
             r"(?<![.\w$])fetch\s*\("
+            r"|(?:globalThis|window|self)\s*\.\s*fetch\s*\("
             r"|(?:globalThis|window|self)\s*\[\s*['\"]fetch['\"]\s*\]"
             r"|\bnew\s+WebSocket\s*\("
         ),
@@ -233,6 +236,7 @@ JS_TS_RULES: tuple[RegexRule, ...] = (
         re.compile(
             r"(?<![.\w$])eval\s*\("
             r"|\bnew\s+Function\s*\("
+            r"|(?<![.\w$])Function\s*\("
             r"|(?<![.\w$])import\s*\("
         ),
         "Dynamic code evaluation (eval, new Function, or dynamic import())",
@@ -306,11 +310,18 @@ HOOK_UNPINNED_MSG = "Unpinned or external URL/git/tarball package install"
 
 
 def _is_link_or_junction(path: Path) -> bool:
-    """Return True for symlinks and (on Python 3.12+ Windows) NTFS junctions."""
+    """Return True for symlinks and Windows NTFS junctions (including Python 3.11)."""
     if os.path.islink(path):
         return True
-    if _IS_JUNCTION is not None and _IS_JUNCTION(path):
-        return True
+    if _IS_JUNCTION is not None:
+        return bool(_IS_JUNCTION(path))
+    if os.name == "nt":
+        tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+        if tag is not None:
+            try:
+                return getattr(os.lstat(path), "st_reparse_tag", 0) == tag
+            except OSError:
+                return False
     return False
 
 
@@ -874,14 +885,25 @@ def apply_allowlist(
     return unsuppressed, suppressed, stale
 
 
+def _resolve_allowlist_path(abs_setup_dir: Path, allowlist_path: Path | None) -> Path | None:
+    """Return the explicit allow-list, or the sibling default file if present."""
+    if allowlist_path is not None:
+        return allowlist_path
+    default_path = abs_setup_dir.parent / DEFAULT_ALLOWLIST_FILENAME
+    if default_path.exists() or os.path.islink(default_path):
+        return default_path
+    return None
+
+
 def scan_setup(setup_dir: Path, allowlist_path: Path | None = None) -> ScanReport:
-    """Scan *setup_dir* read-only and optionally apply *allowlist_path*."""
+    """Scan *setup_dir* read-only and optionally apply an explicit or default allow-list."""
     abs_setup_dir = Path(os.path.abspath(setup_dir))
     if not abs_setup_dir.exists():
         raise ScannerError(f"Setup directory does not exist: {setup_dir}")
     if not abs_setup_dir.is_dir():
         raise ScannerError(f"Setup path is not a directory: {setup_dir}")
-    entries = load_allowlist(allowlist_path, abs_setup_dir) if allowlist_path is not None else []
+    effective_allowlist = _resolve_allowlist_path(abs_setup_dir, allowlist_path)
+    entries = load_allowlist(effective_allowlist, abs_setup_dir) if effective_allowlist is not None else []
     raw_findings = _walk_setup(abs_setup_dir)
     unsuppressed, suppressed, stale = apply_allowlist(raw_findings, entries)
     return ScanReport(

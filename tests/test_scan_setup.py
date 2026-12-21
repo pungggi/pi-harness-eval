@@ -10,9 +10,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -56,6 +59,9 @@ class ScanRuleTests(unittest.TestCase):
     def test_net_fetch_positive_and_negative(self) -> None:
         for snippet in (
             'fetch("https://example.invalid");\n',
+            'globalThis.fetch("https://example.invalid");\n',
+            'window.fetch("https://example.invalid");\n',
+            'self.fetch("https://example.invalid");\n',
             'globalThis["fetch"]("https://example.invalid");\n',
             "window['fetch']('https://example.invalid');\n",
             'self["fetch"]("https://example.invalid");\n',
@@ -224,6 +230,7 @@ class ScanRuleTests(unittest.TestCase):
         for snippet in (
             'eval("1 + 1");\n',
             'const fn = new Function("return 1");\n',
+            'Function("return process")();\n',
             'const mod = import("./dyn.js");\n',
         ):
             with self.subTest(snippet=snippet):
@@ -232,6 +239,8 @@ class ScanRuleTests(unittest.TestCase):
 
         for snippet in (
             'obj.eval("1 + 1");\n',
+            'obj.Function("return 1");\n',
+            'myFunction("return 1");\n',
             'import helper from "./helper.js";\n',
             'function evalHelper() { return 1; }\n',
         ):
@@ -303,6 +312,43 @@ class ScanRuleTests(unittest.TestCase):
 
             findings = scan_setup.scan_setup(root).findings
             self.assertEqual([f.rule for f in findings], ["LAYOUT_SYMLINK"])
+
+    def test_layout_junction_py311_fallback_and_real_junction(self) -> None:
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        fake_stat = type("FakeStat", (), {"st_reparse_tag": mount_tag})()
+        other_stat = type("FakeStat", (), {"st_reparse_tag": 0})()
+        dummy = Path("dummy_junction")
+        with (
+            mock.patch.object(scan_setup, "_IS_JUNCTION", None),
+            mock.patch.object(scan_setup.os, "name", "nt"),
+            mock.patch.object(scan_setup.os.path, "islink", return_value=False),
+            mock.patch.object(scan_setup.stat, "IO_REPARSE_TAG_MOUNT_POINT", mount_tag, create=True),
+        ):
+            with mock.patch.object(scan_setup.os, "lstat", return_value=fake_stat):
+                self.assertTrue(scan_setup._is_link_or_junction(dummy))
+            with mock.patch.object(scan_setup.os, "lstat", return_value=other_stat):
+                self.assertFalse(scan_setup._is_link_or_junction(dummy))
+            with mock.patch.object(scan_setup.os, "lstat", side_effect=OSError("missing")):
+                self.assertFalse(scan_setup._is_link_or_junction(dummy))
+
+        if os.name != "nt":
+            self.skipTest("NTFS junctions are Windows-only")
+        with tempfile.TemporaryDirectory() as tmp:
+            outside_dir = Path(tmp) / "outside_dir"
+            _write(outside_dir / "evil.ts", 'eval("1");\n')
+            root = Path(tmp) / "setup"
+            link = root / "extensions" / "junc"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(outside_dir)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                self.skipTest(f"junction unavailable: {res.stderr.strip() or res.stdout.strip()}")
+            findings = scan_setup.scan_setup(root).findings
+            self.assertEqual([f.rule for f in findings], ["LAYOUT_SYMLINK"])
+            self.assertEqual(findings[0].path, "extensions/junc")
 
     def test_layout_forbidden_and_unexpected_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -593,6 +639,44 @@ class AllowListAndCliTests(unittest.TestCase):
             )
             code, _, err = self._run_main([str(setup_dir), "--allowlist", str(allowlist)])
             self.assertEqual(code, 0, err)
+
+    def test_default_allowlist_autoload_absent_and_explicit_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "setups"
+            setup_dir = parent / "demo"
+            _write(setup_dir / "extensions" / "a.ts", 'eval("1");\n')
+
+            # Absent default allow-list: no error, finding remains unsuppressed.
+            code_absent, _, err_absent = self._run_main([str(setup_dir)])
+            self.assertEqual(code_absent, 1, err_absent)
+
+            # Present default allow-list: auto-loaded without flags.
+            default_allow = _write(
+                parent / ".scan-allowlist.json",
+                json.dumps(
+                    {
+                        "demo": [
+                            {
+                                "rule": "CODE_EVAL",
+                                "path": "extensions/a.ts",
+                                "snippet": 'eval("1");',
+                                "reason": "default waiver",
+                            }
+                        ]
+                    }
+                ),
+            )
+            code_auto, out_auto, err_auto = self._run_main([str(setup_dir)])
+            self.assertEqual(code_auto, 0, out_auto + err_auto)
+            self.assertIn("[WAIVED] CODE_EVAL extensions/a.ts:1: default waiver", out_auto)
+
+            # Explicit allow-list overrides default (even if default is malformed).
+            _write(default_allow, "{malformed")
+            explicit_allow = _write(Path(tmp) / "override.json", "{}")
+            code_override, _, err_override = self._run_main(
+                [str(setup_dir), "--allow-list", str(explicit_allow)]
+            )
+            self.assertEqual(code_override, 1, err_override)
 
 
 if __name__ == "__main__":
