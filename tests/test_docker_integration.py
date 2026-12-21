@@ -125,7 +125,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             self._send_chunk(b'data: {"chunk":0}\n\n')
-            time.sleep(5)
+            time.sleep(10)
             try:
                 self._send_chunk(b'data: {"chunk":1}\n\n')
                 self.wfile.write(b"0\r\n\r\n")
@@ -137,6 +137,110 @@ class Handler(http.server.BaseHTTPRequestHandler):
             parsed = json.loads(body.decode("utf-8")) if body else {}
         except ValueError:
             parsed = {}
+        if mode == "pi_bash_tool" and isinstance(parsed, dict):
+            model = parsed.get("model") or "deepseek-v4.1-flash"
+            messages = parsed.get("messages") or []
+            has_tool_result = any(
+                isinstance(m, dict) and m.get("role") == "tool" for m in messages
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if not has_tool_result:
+                bash_cmd = (
+                    'test "$(id -u)" -ne 0 '
+                    "&& grep -qE '^CapEff:[[:space:]]+0000000000000000$' /proc/self/status "
+                    "&& grep -qE '^NoNewPrivs:[[:space:]]+1$' /proc/self/status "
+                    "&& git init -q && git status -s && echo HARDENED_BASH_GIT_OK"
+                )
+                events = [
+                    {
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_bash_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": json.dumps({"command": bash_cmd}),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 20,
+                            "total_tokens": 120,
+                        },
+                    },
+                ]
+            else:
+                events = [
+                    {
+                        "id": "chatcmpl-2",
+                        "object": "chat.completion.chunk",
+                        "created": 2,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "done"},
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "chatcmpl-2",
+                        "object": "chat.completion.chunk",
+                        "created": 2,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 5,
+                            "total_tokens": 125,
+                        },
+                    },
+                ]
+            for ev in events:
+                self._send_chunk(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            self._send_chunk(b"data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
         if isinstance(parsed, dict) and parsed.get("stream") is True:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -385,6 +489,7 @@ class DockerStubIntegrationTests(unittest.TestCase):
         api_key: str,
         base_url: str | None = None,
         timeout: int = 20,
+        image: str = STUB_IMAGE,
         extra_args: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
@@ -398,7 +503,7 @@ class DockerStubIntegrationTests(unittest.TestCase):
             sys.executable,
             str(REPO_ROOT / "eval_runner.py"),
             "--image",
-            STUB_IMAGE,
+            image,
             "--setups-dir",
             str(setups_dir),
             "--tasks-dir",
@@ -606,6 +711,8 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     net_name,
                     "--network-alias",
                     "eval-proxy",
+                    "--user",
+                    "1000:1000",
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",
                     "--read-only",
@@ -702,6 +809,8 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     net_name,
                     "--network-alias",
                     "eval-proxy",
+                    "--user",
+                    "1000:1000",
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",
                     "--read-only",
@@ -855,6 +964,8 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     net_name,
                     "--network-alias",
                     "eval-proxy",
+                    "--user",
+                    "1000:1000",
                     "--cap-drop=ALL",
                     "--security-opt=no-new-privileges",
                     "--read-only",
@@ -891,26 +1002,34 @@ class DockerStubIntegrationTests(unittest.TestCase):
                     "python3",
                     "-c",
                     (
-                        "import socket\n"
+                        "import socket, time\n"
                         "s = socket.create_connection(('eval-proxy', 8080), timeout=5)\n"
                         "s.settimeout(5)\n"
                         "s.sendall(b'POST /v1/chat/completions HTTP/1.1\\r\\nHost: eval-proxy:8080\\r\\nContent-Length: 2\\r\\n\\r\\n{}')\n"
+                        "t0 = time.monotonic()\n"
                         "buf = b''\n"
+                        "timed_out = False\n"
                         "while True:\n"
                         "    try:\n"
                         "        d = s.recv(4096)\n"
+                        "    except TimeoutError:\n"
+                        "        timed_out = True\n"
+                        "        break\n"
                         "    except OSError:\n"
                         "        break\n"
                         "    if not d:\n"
                         "        break\n"
                         "    buf += d\n"
+                        "elapsed = time.monotonic() - t0\n"
+                        "assert not timed_out, f'client read timed out after {elapsed:.2f}s instead of proxy aborting'\n"
+                        "assert elapsed < 4.0, f'expected proxy abort before client timeout, took {elapsed:.2f}s'\n"
                         "assert b'chunk' in buf, f'missing first chunk: {buf!r}'\n"
                         "assert b'0\\r\\n\\r\\n' not in buf, f'stream ended cleanly instead of aborting: {buf!r}'\n"
                     ),
                 ],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=25,
                 check=False,
             )
             self.assertEqual(client.returncode, 0, client.stdout + client.stderr)
@@ -1064,6 +1183,8 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 _docker_net_rm(net_name)
 
     def test_hardening_smoke_stub_and_real_pi(self) -> None:
+        import eval_runner
+
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp)
             proc, results_csv = self._run_eval(
@@ -1079,45 +1200,91 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 row = next(csv.DictReader(fh))
             self.assertEqual(row["status"], "passed", self._logs_dump(workdir))
 
-        real_check = subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--pids-limit",
-                "256",
-                "--memory",
-                "512m",
-                "--memory-swap",
-                "512m",
-                "--cpus",
-                "1",
-                *_host_user_args(),
-                "-e",
-                "HOME=/tmp/pi-home",
-                BASE_IMAGE,
-                "bash",
-                "-c",
-                (
-                    "set -euo pipefail; "
-                    "mkdir -p /tmp/pi-home /tmp/repo; "
-                    'test "$(id -u)" -ne 0; '
-                    "grep -q $'^CapEff:\\t0000000000000000$' /proc/self/status; "
-                    "grep -q $'^NoNewPrivs:\\t1$' /proc/self/status; "
-                    "pi --version >/dev/null; "
-                    "cd /tmp/repo && git init -q && git status -s"
-                ),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(real_check.returncode, 0, real_check.stdout + real_check.stderr)
+        # Inspect a running container started with runner hardening flags to verify
+        # that MemorySwap equals Memory (swap disabled).
+        mem_cname = f"eval-test-mem-{uuid.uuid4().hex[:8]}"
+        try:
+            subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    mem_cname,
+                    "--network",
+                    "none",
+                    *eval_runner._hardening_flags(pids_limit=256, memory="512m", cpus="1"),
+                    *_host_user_args(),
+                    BASE_IMAGE,
+                    "sleep",
+                    "30",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            inspect = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "-f",
+                    "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}",
+                    mem_cname,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            mem_val, swap_val = (int(part) for part in inspect.stdout.strip().split())
+            expected_bytes = 512 * 1024 * 1024
+            self.assertEqual(mem_val, expected_bytes)
+            self.assertEqual(swap_val, mem_val)
+        finally:
+            _docker_rm_f(mem_cname)
+
+        # Run real pi through the hardened container and unprivileged proxy:
+        # fake upstream replies with a bash tool call that checks non-root,
+        # CapEff=0, NoNewPrivs=1, git init, and git status, then replies "done".
+        (self.upstream_dir / "requests.jsonl").write_text("", encoding="utf-8")
+        (self.upstream_dir / "mode").write_text("pi_bash_tool", encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            proc, results_csv = self._run_eval(
+                workdir,
+                setups_dir=REPO_ROOT / "setups",
+                setups="stock-pi",
+                api_key="test-real-secret-v12",
+                timeout=45,
+                image=BASE_IMAGE,
+                extra_args=["--pids-limit", "256", "--memory", "512m", "--cpus", "1"],
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                proc.stdout + proc.stderr + "\n" + self._logs_dump(workdir),
+            )
+            with results_csv.open("r", encoding="utf-8", newline="") as fh:
+                row = next(csv.DictReader(fh))
+            # sample_bugfix stays unedited so grading exits 1 ("failed"), proving
+            # real pi completed cleanly with no infrastructure error or timeout.
+            self.assertEqual(row["status"], "failed", self._logs_dump(workdir))
+
+            reqs = self._read_upstream_requests()
+            chat_reqs = [
+                r for r in reqs if r["method"] == "POST" and r["path"] == "/v1/chat/completions"
+            ]
+            self.assertEqual(len(chat_reqs), 2, f"Expected 2 chat completions, got {reqs}")
+            turn2_body = json.loads(str(chat_reqs[1]["body"]))
+            tool_msgs = [
+                m for m in turn2_body.get("messages", [])
+                if isinstance(m, dict) and m.get("role") == "tool"
+            ]
+            self.assertTrue(
+                any("HARDENED_BASH_GIT_OK" in json.dumps(m) for m in tool_msgs),
+                f"Expected HARDENED_BASH_GIT_OK in tool messages: {tool_msgs}",
+            )
 
 
 if __name__ == "__main__":
