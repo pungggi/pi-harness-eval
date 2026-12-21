@@ -4,7 +4,7 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-21
 
 Official run on commit `fd6fac0` (E2E Eval workflow run 50890618770 in this
 repository): `stock-pi` passed 2 of 3 tasks (66.7 %, 95 % Wilson interval 20.8
