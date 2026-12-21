@@ -431,3 +431,27 @@ Additions found during implementation are merged into this list.
 - **Evidence**: `docs/DESIGN-v1.3.md` section 5; unit and fake-docker tests
   cover exact, OpenRouter-suffixed, and fallback signals, primary-field
   precedence, and non-leakage across retries.
+
+## D34: Runner flag `--thinking-mode` (`enabled` or `disabled`)
+
+- **What**: adds `--thinking-mode` with choices `enabled` and `disabled`
+  (unset by default). When set, the runner writes
+  `"samplingParams": {"thinking": {"type": "<mode>"}}` into the entry matching
+  `EVAL_MODEL` inside the `eval` provider it generates, keeping any other keys
+  of an existing `samplingParams` object and only setting or overwriting
+  `thinking`. `results.csv` stays at 22 columns; the dry-run and per-run
+  console headers log `thinking_mode=<enabled|disabled|default>`, and when the
+  flag is set the runner writes `[eval_runner] thinking-mode: <mode>` at the
+  top of `<task>_pass<n>.stderr.log`. Capture mode in `docker/eval-proxy.mjs`
+  stores `thinking` and `reasoning_effort` when present (no other body fields,
+  no headers), and `--report-setups` shows them in `--report-json` and the
+  `Thinking` table column. `.github/workflows/e2e.yml` is unchanged.
+- **Why**: maintainer decision for `v1.3`. A thinking-level experiment showed
+  zero reasoning tokens and zero thinking blocks in every run, so the effort
+  value `pi` sends is not honoured by that endpoint; the vendor's thinking
+  switch is the `thinking.type` parameter passed through `samplingParams`.
+- **Evidence**: unit tests cover unset, enabled, disabled, template
+  `samplingParams` preservation, setup `eval` override, 22 CSV columns, and
+  console/stderr logging; fake-docker tests verify the staged
+  `/pi-agent/models.json`; Docker tests with the real image prove `--report-setups`
+  captures `"thinking": {"type": "enabled"}` when set and omits it when unset.
