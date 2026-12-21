@@ -1338,6 +1338,7 @@ class DockerStubIntegrationTests(unittest.TestCase):
     def test_proxy_start_line_for_in_flight_request(self) -> None:
         import re
         import threading
+        from unittest import mock
         import eval_runner
 
         (self.upstream_dir / "mode").write_text("hang_in_flight", encoding="utf-8")
@@ -1383,26 +1384,27 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 except BaseException as exc:  # pragma: no cover - surfaced below
                     error_holder.append(exc)
 
-            session.start()
-            try:
-                worker = threading.Thread(target=_run, daemon=True)
-                worker.start()
-                saw_start_before_kill = False
-                saw_completion_early = False
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline and worker.is_alive():
-                    proxy_logs = eval_runner.read_container_logs(
-                        session.proxy_name, secret="test-real-secret-v13"
-                    )
-                    if "POST /v1/chat/completions START" in proxy_logs:
-                        saw_start_before_kill = True
-                        if re.search(r"POST /v1/chat/completions \d+ ", proxy_logs):
-                            saw_completion_early = True
-                        break
-                    time.sleep(0.1)
-                worker.join(timeout=30)
-            finally:
-                session.stop(save_logs=True)
+            with mock.patch.dict(os.environ, {"EVAL_API_KEY": "test-real-secret-v13"}):
+                session.start()
+                try:
+                    worker = threading.Thread(target=_run, daemon=True)
+                    worker.start()
+                    saw_start_before_kill = False
+                    saw_completion_early = False
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and worker.is_alive():
+                        proxy_logs = eval_runner.read_container_logs(
+                            session.proxy_name, secret="test-real-secret-v13"
+                        )
+                        if "POST /v1/chat/completions START" in proxy_logs:
+                            saw_start_before_kill = True
+                            if re.search(r"POST /v1/chat/completions \d+ ", proxy_logs):
+                                saw_completion_early = True
+                            break
+                        time.sleep(0.1)
+                    worker.join(timeout=30)
+                finally:
+                    session.stop(save_logs=True)
 
             self.assertEqual(error_holder, [])
             self.assertEqual(len(result_holder), 1)
