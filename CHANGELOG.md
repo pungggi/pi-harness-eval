@@ -30,7 +30,7 @@ Every request went through the proxy. A timeout row is a measured outcome
 
 - **Key isolation for agent and preflight containers**: `EVAL_API_KEY` inside agent and preflight containers is now the dummy value `eval-proxy-dummy`, while `models.json` points at `http://eval-proxy:8080<base_path>`. The real key reaches only the proxy container via `-e EVAL_API_KEY`.
 - **Dry-run output**: `--dry-run` now prints the redacted internal network creation, proxy startup, `bridge` connect, teardown, and hardened container commands.
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-21
 
 ### Added
 
