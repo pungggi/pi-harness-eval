@@ -119,6 +119,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(5)
             self._send_json(200, {"late": True})
             return
+        if mode == "hang_in_flight":
+            time.sleep(15)
+            self._send_json(200, {"late": True})
+            return
         if mode == "hang_mid_stream":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -573,17 +577,26 @@ class DockerStubIntegrationTests(unittest.TestCase):
             self.assertEqual(by_setup["stock-pi"]["lines_deleted"], "1")
             self.assertEqual(by_setup["stock-pi"]["files_changed"], "1")
             self.assertEqual(by_setup["stock-pi"]["tests_touched"], "false")
+            self.assertEqual(by_setup["stock-pi"]["correct_at_timeout"], "")
+            self.assertEqual(by_setup["stock-pi"]["tokens_estimated"], "false")
 
             self.assertEqual(by_setup["setup-assert"]["status"], "passed", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-cheat"]["status"], "failed", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-noop"]["status"], "failed", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-noop"]["files_changed"], "0")
             self.assertEqual(by_setup["setup-hang"]["status"], "timeout", self._logs_dump(workdir))
+            self.assertEqual(by_setup["setup-hang"]["passed"], "false")
             self.assertEqual(by_setup["setup-hang"]["lines_added"], "")
+            self.assertEqual(by_setup["setup-hang"]["correct_at_timeout"], "false", self._logs_dump(workdir))
+            self.assertEqual(by_setup["setup-hang"]["tokens_estimated"], "false")
             self.assertEqual(by_setup["setup-error"]["status"], "error", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-error"]["lines_added"], "")
+            self.assertEqual(by_setup["setup-error"]["correct_at_timeout"], "")
+            self.assertEqual(by_setup["setup-error"]["tokens_estimated"], "false")
             self.assertEqual(by_setup["setup-crash"]["status"], "error", self._logs_dump(workdir))
             self.assertEqual(by_setup["setup-crash"]["lines_added"], "")
+            self.assertEqual(by_setup["setup-crash"]["correct_at_timeout"], "")
+            self.assertEqual(by_setup["setup-crash"]["tokens_estimated"], "false")
 
             logs_dir = workdir / "logs"
             for log_file in logs_dir.rglob("*.log"):
@@ -594,6 +607,7 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn("message_update", hang_log)
+            self.assertTrue((logs_dir / "setup-hang" / "sample_bugfix_pass1.grade.log").is_file())
 
             # Resume skips completed setups (passed, failed, timeout) and exits 0
             proc_resume, _ = self._run_eval(
@@ -647,6 +661,8 @@ class DockerStubIntegrationTests(unittest.TestCase):
             self.assertEqual(row["cache_write_tokens"], "50")
             self.assertEqual(row["lines_added"], "")
             self.assertEqual(row["tests_touched"], "")
+            self.assertEqual(row["correct_at_timeout"], "")
+            self.assertEqual(row["tokens_estimated"], "false")
             self.assertLess(float(row["duration_sec"]), 19.0)
             grade_log = workdir / "logs" / "setup-budget" / "sample_bugfix_pass1.grade.log"
             self.assertFalse(grade_log.exists())
@@ -1285,6 +1301,117 @@ class DockerStubIntegrationTests(unittest.TestCase):
                 any("HARDENED_BASH_GIT_OK" in json.dumps(m) for m in tool_msgs),
                 f"Expected HARDENED_BASH_GIT_OK in tool messages: {tool_msgs}",
             )
+
+    def test_timeout_grading_correct_at_timeout_and_stream_cut_docker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            setups_dir = self._make_single_setup(workdir, "setup-hang-fix", "hang-fix")
+            (setups_dir / "setup-stream-cut").mkdir(parents=True)
+            (setups_dir / "setup-stream-cut" / "stub-mode").write_text("stream-cut\n", encoding="utf-8")
+            proc, results_csv = self._run_eval(
+                workdir,
+                setups_dir=setups_dir,
+                setups="setup-hang-fix,setup-stream-cut",
+                api_key="test-real-secret-v13",
+                timeout=3,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr + "\n" + self._logs_dump(workdir))
+            with results_csv.open("r", encoding="utf-8", newline="") as fh:
+                by_setup = {row["setup"]: row for row in csv.DictReader(fh)}
+            fix_row = by_setup["setup-hang-fix"]
+            self.assertEqual(fix_row["status"], "timeout", self._logs_dump(workdir))
+            self.assertEqual(fix_row["passed"], "false")
+            self.assertEqual(fix_row["lines_added"], "")
+            self.assertEqual(fix_row["correct_at_timeout"], "true", self._logs_dump(workdir))
+            self.assertEqual(fix_row["tokens_estimated"], "false")
+            self.assertTrue(
+                (workdir / "logs" / "setup-hang-fix" / "sample_bugfix_pass1.grade.log").is_file()
+            )
+            self.assertIn("time-limited 1, of which correct 1 (setup-hang-fix)", proc.stdout)
+
+            cut_row = by_setup["setup-stream-cut"]
+            self.assertEqual(cut_row["status"], "timeout", self._logs_dump(workdir))
+            self.assertEqual(cut_row["output_tokens"], "23")
+            self.assertEqual(cut_row["tokens_estimated"], "true")
+            self.assertEqual(cut_row["correct_at_timeout"], "false", self._logs_dump(workdir))
+
+    def test_proxy_start_line_for_in_flight_request(self) -> None:
+        import re
+        import threading
+        import eval_runner
+
+        (self.upstream_dir / "mode").write_text("hang_in_flight", encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            setups_dir = self._make_single_setup(workdir, "setup-in-flight", "hang-in-flight")
+            logs_dir = workdir / "logs"
+            tracker = eval_runner.ActiveContainerTracker()
+            upstream = eval_runner.parse_upstream_url(self.upstream_base_url)
+            session = eval_runner.ProxySession(
+                image=STUB_IMAGE,
+                tracker=tracker,
+                mode="proxy",
+                upstream=upstream,
+                api_key="test-real-secret-v13",
+                idle_timeout_sec="30",
+                logs_dir=logs_dir,
+            )
+            result_holder: list[eval_runner.ResultRow] = []
+            error_holder: list[BaseException] = []
+
+            def _run() -> None:
+                try:
+                    result_holder.append(
+                        eval_runner.execute_single_run(
+                            eval_runner.RunSpec("setup-in-flight", "sample_bugfix", 1),
+                            setups_dir=setups_dir,
+                            tasks_dir=FIXTURES_DIR / "stub_tasks",
+                            logs_dir=logs_dir,
+                            image=STUB_IMAGE,
+                            base_url=self.upstream_base_url,
+                            model_id="deepseek-v4.1-flash",
+                            thinking=None,
+                            timeout_sec=6,
+                            grade_timeout_sec=30,
+                            template_path=None,
+                            keep_workdirs=False,
+                            api_key="test-real-secret-v13",
+                            tracker=tracker,
+                            network_name=session.network_name,
+                        )
+                    )
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    error_holder.append(exc)
+
+            session.start()
+            try:
+                worker = threading.Thread(target=_run, daemon=True)
+                worker.start()
+                saw_start_before_kill = False
+                saw_completion_early = False
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and worker.is_alive():
+                    proxy_logs = eval_runner.read_container_logs(
+                        session.proxy_name, secret="test-real-secret-v13"
+                    )
+                    if "POST /v1/chat/completions START" in proxy_logs:
+                        saw_start_before_kill = True
+                        if re.search(r"POST /v1/chat/completions \d+ ", proxy_logs):
+                            saw_completion_early = True
+                        break
+                    time.sleep(0.1)
+                worker.join(timeout=30)
+            finally:
+                session.stop(save_logs=True)
+
+            self.assertEqual(error_holder, [])
+            self.assertEqual(len(result_holder), 1)
+            self.assertEqual(result_holder[0].status, "timeout", self._logs_dump(workdir))
+            self.assertTrue(saw_start_before_kill, "Expected START line before agent kill")
+            self.assertFalse(saw_completion_early, "Unexpected completion line before upstream responded")
+            proxy_log = (logs_dir / "proxy.log").read_text(encoding="utf-8")
+            self.assertIn("POST /v1/chat/completions START", proxy_log)
+            self.assertNotIn("test-real-secret-v13", proxy_log)
 
 
 if __name__ == "__main__":

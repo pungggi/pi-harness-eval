@@ -111,13 +111,14 @@ class CsvAndResumeTests(unittest.TestCase):
             lines = csv_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 3)
             self.assertEqual(lines[0].split(","), eval_runner.CSV_COLUMNS)
+            self.assertEqual(len(eval_runner.CSV_COLUMNS), 22)
             self.assertEqual(
                 lines[1],
-                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160,,,,,0,,,,",
+                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160,,,,,0,,,,,,false",
             )
             self.assertEqual(
                 lines[2],
-                "custom,task_01,1,false,5.0,40,5,failed,0,0,40,,,,,0,,,,",
+                "custom,task_01,1,false,5.0,40,5,failed,0,0,40,,,,,0,,,,,,false",
             )
 
     def test_csv_supports_11_and_13_column_legacy_rows_and_15_column_rows(self) -> None:
@@ -252,13 +253,110 @@ class CsvAndResumeTests(unittest.TestCase):
             # Partial empty/filled diff columns must fail validation.
             bad_csv = Path(tmp) / "bad.csv"
             bad_csv.write_text(
-                ",".join(eval_runner.CSV_COLUMNS)
+                ",".join(eval_runner.CSV_COLUMNS_20)
                 + "\ns1,t1,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0,1,,,\n"
                 + "s2,t1,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0,1,0,1,false\n",
                 encoding="utf-8",
             )
             with self.assertRaises(eval_runner.ConfigError):
                 eval_runner.load_results(bad_csv)
+
+    def test_csv_supports_20_21_and_22_column_rows_and_validates_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Width 20 header and row
+            csv_20 = root / "r20.csv"
+            csv_20.write_text(
+                ",".join(eval_runner.CSV_COLUMNS_20)
+                + "\ns1,t1,1,true,1.0,10,5,passed,2,1,13,0.0010000000,0.0020000000,m1,1.10.0,1,3,1,2,false\n",
+                encoding="utf-8",
+            )
+            rows_20, _ = eval_runner.load_results(csv_20)
+            self.assertEqual(len(rows_20), 1)
+            self.assertIsNone(rows_20[0].correct_at_timeout)
+            self.assertFalse(rows_20[0].tokens_estimated)
+
+            # Width 21 header and rows
+            csv_21 = root / "r21.csv"
+            csv_21.write_text(
+                "\n".join(
+                    [
+                        ",".join(eval_runner.CSV_COLUMNS_21),
+                        "s1,t1,1,false,600.0,10,5,timeout,0,0,10,,,m1,1.10.0,0,,,,,true",
+                        "s2,t1,1,false,600.0,10,5,timeout,0,0,10,,,m1,1.10.0,0,,,,,false",
+                        "s3,t1,1,false,600.0,10,5,timeout,0,0,10,,,m1,1.10.0,0,,,,,",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rows_21, completed_21 = eval_runner.load_results(csv_21)
+            self.assertEqual([r.correct_at_timeout for r in rows_21], [True, False, None])
+            self.assertTrue(all(r.tokens_estimated is False for r in rows_21))
+            self.assertEqual(len(completed_21), 3)
+
+            # Width 22 round trip with all values
+            csv_22 = root / "r22.csv"
+            r_true = eval_runner.ResultRow(
+                "s1", "t1", 1, False, 600.0, 10, 23, "timeout", 0, 0, 10,
+                0.001, 0.002, "m1", "1.10.0", 0, None, None, None, None, True, True,
+            )
+            r_false = eval_runner.ResultRow(
+                "s2", "t1", 1, False, 600.0, 10, 5, "timeout", 0, 0, 10,
+                0.001, 0.002, "m1", "1.10.0", 0, None, None, None, None, False, False,
+            )
+            r_empty = eval_runner.ResultRow(
+                "s3", "t1", 1, False, 600.0, 10, 8, "budget", 0, 0, 10,
+                0.001, 0.002, "m1", "1.10.0", 0, None, None, None, None, None, True,
+            )
+            for row in (r_true, r_false, r_empty):
+                eval_runner.append_result_row(csv_22, row)
+            rows_22, _ = eval_runner.load_results(csv_22)
+            self.assertEqual(rows_22, [r_true, r_false, r_empty])
+
+            # All accepted widths in one headerless check
+            headerless = root / "mixed.csv"
+            headerless.write_text(
+                "\n".join(
+                    [
+                        "a,t,1,true,1.0,1,1,passed",
+                        "b,t,1,true,1.0,1,1,passed,0,0,1",
+                        "c,t,1,true,1.0,1,1,passed,0,0,1,,",
+                        "d,t,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0",
+                        "e,t,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0",
+                        "f,t,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0,1,0,1,false",
+                        "g,t,1,false,1.0,1,1,timeout,0,0,1,,,m,1.10.0,0,,,,,true",
+                        "h,t,1,false,1.0,1,1,timeout,0,0,1,,,m,1.10.0,0,,,,,false,true",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            mixed_rows, _ = eval_runner.load_results(headerless)
+            self.assertEqual(len(mixed_rows), 8)
+            self.assertEqual(mixed_rows[6].correct_at_timeout, True)
+            self.assertEqual(mixed_rows[6].tokens_estimated, False)
+            self.assertEqual(mixed_rows[7].correct_at_timeout, False)
+            self.assertEqual(mixed_rows[7].tokens_estimated, True)
+
+            # Invalid values for columns 21 and 22 must be rejected
+            for bad_row in (
+                "s1,t1,1,false,1.0,1,1,timeout,0,0,1,,,m,1.10.0,0,,,,,maybe,false",
+                "s1,t1,1,false,1.0,1,1,timeout,0,0,1,,,m,1.10.0,0,,,,,1,false",
+                "s1,t1,1,false,1.0,1,1,timeout,0,0,1,,,m,1.10.0,0,,,,,true,",
+                "s1,t1,1,false,1.0,1,1,timeout,0,0,1,,,m,1.10.0,0,,,,,true,yes",
+            ):
+                with self.subTest(bad_row=bad_row):
+                    bad = root / "bad_tail.csv"
+                    bad.write_text(
+                        ",".join(eval_runner.CSV_COLUMNS)
+                        + "\n"
+                        + bad_row
+                        + "\ns2,t1,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0,0,0,0,false,,false\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(eval_runner.ConfigError):
+                        eval_runner.load_results(bad)
 
     def test_resume_keys_completed_vs_error_duplicates_legacy_and_torn_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -444,10 +542,38 @@ class SummaryTableTests(unittest.TestCase):
             eval_runner.ResultRow("stock-pi", "task_x", 1, False, 1.0, 0, 0, "error"),
         ]
         table = eval_runner.format_summary(rows)
-        self.assertIn("- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi)", table)
+        self.assertIn("- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi); time-limited 1, of which correct 0 (heavy)", table)
         self.assertIn("- task_02_one_setup: passed 2/5 (stock-pi)", table)
         self.assertIn("- task_03_tie: passed 1/2 (alpha) to 1/2 (beta)", table)
         self.assertIn("- task_x: no completed runs", table)
+
+    def test_per_task_lines_time_limited_clause(self) -> None:
+        rows = [
+            # Single setup with no timeout -> clause omitted
+            eval_runner.ResultRow("stock-pi", "t1_none", 1, True, 1.0, 10, 5, "passed"),
+            # Single setup with 1 timeout, correct
+            eval_runner.ResultRow("stock-pi", "t2_one", 1, True, 1.0, 10, 5, "passed"),
+            eval_runner.ResultRow("stock-pi", "t2_one", 2, False, 600.0, 10, 5, "timeout", correct_at_timeout=True),
+            # Single setup with 2 timeouts: one False, one None (empty)
+            eval_runner.ResultRow("stock-pi", "t3_zero", 1, False, 600.0, 10, 5, "timeout", correct_at_timeout=False),
+            eval_runner.ResultRow("stock-pi", "t3_zero", 2, False, 600.0, 10, 5, "timeout", correct_at_timeout=None),
+            # Multiple setups: alpha (1 timeout, 1 correct), beta (0 timeouts), zeta (2 timeouts, 1 correct)
+            eval_runner.ResultRow("zeta", "t4_multi", 1, False, 600.0, 10, 5, "timeout", correct_at_timeout=True),
+            eval_runner.ResultRow("zeta", "t4_multi", 2, False, 600.0, 10, 5, "timeout", correct_at_timeout=False),
+            eval_runner.ResultRow("beta", "t4_multi", 1, True, 5.0, 10, 5, "passed"),
+            eval_runner.ResultRow("alpha", "t4_multi", 1, False, 600.0, 10, 5, "timeout", correct_at_timeout=True),
+            # Error only -> no completed runs, no clause
+            eval_runner.ResultRow("stock-pi", "t5_err", 1, False, 1.0, 0, 0, "error"),
+        ]
+        lines = eval_runner.format_summary(rows).splitlines()
+        self.assertIn("- t1_none: passed 1/1 (stock-pi)", lines)
+        self.assertIn("- t2_one: passed 1/2 (stock-pi); time-limited 1, of which correct 1", lines)
+        self.assertIn("- t3_zero: passed 0/2 (stock-pi); time-limited 2, of which correct 0", lines)
+        self.assertIn(
+            "- t4_multi: passed 0/1 (alpha) to 1/1 (beta); time-limited 1, of which correct 1 (alpha); time-limited 2, of which correct 1 (zeta)",
+            lines,
+        )
+        self.assertIn("- t5_err: no completed runs", lines)
 
 
 class JsonlUsageAndStatusTests(unittest.TestCase):
@@ -567,6 +693,158 @@ class JsonlUsageAndStatusTests(unittest.TestCase):
         self.assertEqual(eval_runner.classify_grade_outcome(False, 1), "failed")
         self.assertEqual(eval_runner.classify_grade_outcome(False, 2), "error")
         self.assertEqual(eval_runner.classify_grade_outcome(True, 0), "failed")
+
+        self.assertIs(eval_runner.classify_timeout_grade_outcome(False, 0), True)
+        self.assertIs(eval_runner.classify_timeout_grade_outcome(False, 1), False)
+        self.assertIsNone(eval_runner.classify_timeout_grade_outcome(False, 2))
+        self.assertIsNone(eval_runner.classify_timeout_grade_outcome(True, 0))
+        self.assertIsNone(eval_runner.classify_timeout_grade_outcome(True, 1))
+
+    def test_estimated_partial_output_tokens_rules(self) -> None:
+        # No usage on cut reply: text_delta + thinking_delta counted, text_end/thinking_end/toolcall_delta ignored.
+        no_usage_lines = [
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "plan"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "content": "plan"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_delta", "delta": "ignored-tool-args"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "content": "hello"}}),
+        ]
+        u_no_usage = eval_runner.parse_jsonl_events(no_usage_lines)
+        self.assertEqual(u_no_usage.output_tokens, 0)
+        self.assertEqual(u_no_usage.estimated_partial_output_tokens, 3)  # ceil((4 + 5) / 4)
+
+        # Exact multiple of 4 (4 chars -> 1 token) with usage.output == 0 and prior finalized turn.
+        zero_out_lines = [
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse", "usage": {"input": 50, "output": 12, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 62}}}),
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}),
+            json.dumps({"type": "message_update", "usage": {"input": 60, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 60}, "assistantMessageEvent": {"type": "text_delta", "delta": "abcd"}}),
+        ]
+        u_zero_out = eval_runner.parse_jsonl_events(zero_out_lines)
+        self.assertEqual(u_zero_out.output_tokens, 12)
+        self.assertEqual(u_zero_out.estimated_partial_output_tokens, 1)
+
+        # Already reported output > 0 skips estimate to avoid double-counting.
+        reported_lines = [
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}),
+            json.dumps({"type": "message_update", "usage": {"input": 50, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 55}, "assistantMessageEvent": {"type": "text_delta", "delta": "lots of text here"}}),
+        ]
+        u_reported = eval_runner.parse_jsonl_events(reported_lines)
+        self.assertEqual(u_reported.output_tokens, 5)
+        self.assertEqual(u_reported.estimated_partial_output_tokens, 0)
+
+        # Finalized message with output == 0 leaves no estimate.
+        ended_zero_lines = [
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello"}}),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "usage": {"input": 10, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 10}}}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ]
+        u_ended = eval_runner.parse_jsonl_events(ended_zero_lines)
+        self.assertEqual(u_ended.estimated_partial_output_tokens, 0)
+
+        # Empty delta string produces 0 estimate.
+        empty_delta = eval_runner.parse_jsonl_events([
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": ""}}),
+        ])
+        self.assertEqual(empty_delta.estimated_partial_output_tokens, 0)
+
+        # message_update without usage still sets _in_assistant and counts delta.
+        orphan_delta = eval_runner.parse_jsonl_events([
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "12345"}}),
+        ])
+        self.assertEqual(orphan_delta.estimated_partial_output_tokens, 2)
+
+    def test_content_filter_detection_and_retry_no_leak(self) -> None:
+        cases = [
+            (
+                "raw_exact",
+                {"role": "assistant", "stopReason": "error", "rawStopReason": "content_filter", "errorMessage": "other"},
+                "provider content filter",
+            ),
+            (
+                "raw_openrouter",
+                {"role": "assistant", "stopReason": "error", "rawStopReason": "content_filter.safety", "errorMessage": "other"},
+                "provider content filter",
+            ),
+            (
+                "fallback_exact",
+                {"role": "assistant", "stopReason": "error", "errorMessage": "Provider finish_reason: content_filter"},
+                "provider content filter",
+            ),
+            (
+                "fallback_openrouter",
+                {"role": "assistant", "stopReason": "error", "errorMessage": "Provider finish_reason: content_filter (native_finish_reason: safety)"},
+                "provider content filter",
+            ),
+            (
+                "primary_wins_over_fallback",
+                {"role": "assistant", "stopReason": "error", "rawStopReason": "stop", "errorMessage": "Provider finish_reason: content_filter"},
+                None,
+            ),
+            (
+                "non_error_stop_reason",
+                {"role": "assistant", "stopReason": "stop", "rawStopReason": "content_filter", "errorMessage": "Provider finish_reason: content_filter"},
+                None,
+            ),
+            (
+                "other_error",
+                {"role": "assistant", "stopReason": "error", "errorMessage": "simulated 429"},
+                None,
+            ),
+            (
+                "prefix_without_dot_or_paren",
+                {"role": "assistant", "stopReason": "error", "rawStopReason": "content_filter_extra", "errorMessage": "Provider finish_reason: content_filter_extra"},
+                None,
+            ),
+        ]
+        for label, message, expected in cases:
+            with self.subTest(label=label):
+                usage = eval_runner.parse_jsonl_events([
+                    json.dumps({"type": "message_end", "message": message}),
+                    json.dumps({"type": "agent_settled", "aborted": False}),
+                ])
+                self.assertEqual(eval_runner.classify_error_detail(usage), expected)
+
+        # Fields on message_start persist into message_end when omitted there.
+        start_only = eval_runner.parse_jsonl_events([
+            json.dumps({
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "rawStopReason": "content_filter",
+                    "errorMessage": "Provider finish_reason: content_filter",
+                },
+            }),
+            json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        self.assertEqual(eval_runner.classify_error_detail(start_only), "provider content filter")
+        self.assertEqual(eval_runner.classify_agent_outcome(False, 0, start_only), "error")
+
+        # Retried content_filter must not leak into subsequent error or stop message.
+        for second_end in (
+            {"role": "assistant", "stopReason": "stop", "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2}},
+            {"role": "assistant", "stopReason": "error", "errorMessage": "simulated 429"},
+        ):
+            with self.subTest(second_stop=second_end["stopReason"]):
+                usage = eval_runner.parse_jsonl_events([
+                    json.dumps({
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "error",
+                            "rawStopReason": "content_filter",
+                            "errorMessage": "Provider finish_reason: content_filter",
+                        },
+                    }),
+                    json.dumps({"type": "auto_retry_end", "success": True, "attempt": 1}),
+                    json.dumps({"type": "message_end", "message": second_end}),
+                    json.dumps({"type": "agent_settled", "aborted": False}),
+                ])
+                self.assertIsNone(eval_runner.classify_error_detail(usage))
 
     def test_budget_classification_order_and_summary_note(self) -> None:
         ok_usage = eval_runner.UsageSummary(10, 5, 0, 0, 10, "stop", True, False, False)

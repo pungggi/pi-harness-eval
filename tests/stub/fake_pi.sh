@@ -149,6 +149,66 @@ case "$mode" in
     printf '%s\n' '{"type":"message_update","usage":{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"hanging"}}'
     sleep 120
     ;;
+  hang-fix)
+    emit_header
+    fix_workspace
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
+    printf '%s\n' '{"type":"message_update","usage":{"input":50,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":55},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"fixed-then-hanging"}}'
+    sleep 120
+    ;;
+  stream-cut)
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"step1"}],"stopReason":"toolUse","usage":{"input":100,"output":20,"cacheRead":10,"cacheWrite":0,"totalTokens":130}}}'
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
+    printf '%s\n' '{"type":"message_update","usage":{"input":100,"output":0,"cacheRead":10,"cacheWrite":0,"totalTokens":110},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"plan"}}'
+    printf '%s\n' '{"type":"message_update","usage":{"input":100,"output":0,"cacheRead":10,"cacheWrite":0,"totalTokens":110},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"hello"}}'
+    sleep 120
+    ;;
+  hang-in-flight)
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
+    printf '%s\n' '{"type":"message_update","usage":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":11},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"waiting"}}'
+    python3 - << 'PY'
+import http.client
+
+conn = http.client.HTTPConnection("eval-proxy", 8080, timeout=30)
+conn.request(
+    "POST",
+    "/v1/chat/completions",
+    body=b"{}",
+    headers={"Content-Type": "application/json"},
+)
+resp = conn.getresponse()
+resp.read()
+conn.close()
+PY
+    sleep 120
+    ;;
+  content-filter)
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"error"}}'
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","rawStopReason":"content_filter","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"errorMessage":"Provider finish_reason: content_filter"}}'
+    printf '%s\n' '{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"Provider finish_reason: content_filter"}'
+    printf '%s\n' '{"type":"agent_settled","aborted":false}'
+    exit 0
+    ;;
+  content-filter-openrouter)
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"error"}}'
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","rawStopReason":"content_filter.safety","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"errorMessage":"Provider finish_reason: content_filter (native_finish_reason: safety)"}}'
+    printf '%s\n' '{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"Provider finish_reason: content_filter (native_finish_reason: safety)"}'
+    printf '%s\n' '{"type":"agent_settled","aborted":false}'
+    exit 0
+    ;;
+  content-filter-fallback)
+    emit_header
+    printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"error"}}'
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"errorMessage":"Provider finish_reason: content_filter"}}'
+    printf '%s\n' '{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"Provider finish_reason: content_filter"}'
+    printf '%s\n' '{"type":"agent_settled","aborted":false}'
+    exit 0
+    ;;
   spend)
     emit_header
     printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
