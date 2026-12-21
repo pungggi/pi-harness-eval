@@ -327,7 +327,7 @@ Additions found during implementation are merged into this list.
   symlinks, Windows NTFS junctions including on Python 3.11, unpinned
   URL/git/tarball specs across package managers even with absolute paths or
   pre-verb global flags while stopping collection at shell redirects such as
-  `2>/dev/null`, and dynamic `settings.json` writes) are flagged while avoiding
+  `2>/dev/null` or flagging moving dist-tags passed with `--tag`, and dynamic `settings.json` writes) are flagged while avoiding
   named false positives (`obj.fetch(`, `regex.exec(`, bare `nc` in JS/TS, and
   attached fd redirects after pinned installs).
 - **Evidence**: `docs/DESIGN-security.md` section 7;

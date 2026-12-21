@@ -56,6 +56,7 @@ FORBIDDEN_TOP_LEVEL: frozenset[str] = frozenset({
 BINARY_CHECK_BYTES = 8192
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 EXACT_SEMVER_RE = re.compile(r"@\d+\.\d+\.\d+$")
+EXACT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 EXACT_COMMIT_SHA_RE = re.compile(r"(?:^|#)[0-9a-fA-F]{40}$")
 DISALLOWED_SPEC_RE = re.compile(
     r"https?://|\bgit:|\bgit\+|\bgithub:|\.tgz\b|\.tar\.gz\b|@latest\b|[~^]",
@@ -422,6 +423,14 @@ def _tokenize_shell_segment(segment: str) -> list[str]:
         return segment.split()
 
 
+def _flag_value_is_unpinned(flag: str, value: str) -> bool:
+    """Return True when the value of a flag points at a moving or external target."""
+    if flag == "--tag":
+        # A dist-tag such as `latest` moves between releases; only a literal version is pinned.
+        return EXACT_VERSION_RE.match(value.strip()) is None
+    return DISALLOWED_SPEC_RE.search(value) is not None
+
+
 def _skip_pre_verb_flags(tokens: list[str], start_idx: int) -> tuple[int, list[str]]:
     """Skip global flags between a package command and its subcommand verb."""
     pre_specs: list[str] = []
@@ -431,11 +440,11 @@ def _skip_pre_verb_flags(tokens: list[str], start_idx: int) -> tuple[int, list[s
         if tok == "--" or not tok.startswith("-"):
             break
         if tok in PKG_VALUE_FLAGS:
-            if idx + 1 < len(tokens) and DISALLOWED_SPEC_RE.search(tokens[idx + 1]):
+            if idx + 1 < len(tokens) and _flag_value_is_unpinned(tok, tokens[idx + 1]):
                 pre_specs.append(tokens[idx + 1])
             idx += 2
             continue
-        if "=" in tok and DISALLOWED_SPEC_RE.search(tok.split("=", 1)[1]):
+        if "=" in tok and _flag_value_is_unpinned(*tok.split("=", 1)):
             pre_specs.append(tok)
         idx += 1
     return idx, pre_specs
@@ -475,12 +484,12 @@ def _extract_pkg_specs_from_command(segment: str) -> list[str]:
             idx += 1
             continue
         if tok in PKG_VALUE_FLAGS:
-            if idx + 1 < len(tokens) and DISALLOWED_SPEC_RE.search(tokens[idx + 1]):
+            if idx + 1 < len(tokens) and _flag_value_is_unpinned(tok, tokens[idx + 1]):
                 specs.append(tokens[idx + 1])
             idx += 2
             continue
         if tok.startswith("-"):
-            if "=" in tok and DISALLOWED_SPEC_RE.search(tok.split("=", 1)[1]):
+            if "=" in tok and _flag_value_is_unpinned(*tok.split("=", 1)):
                 specs.append(tok)
             idx += 1
             continue
