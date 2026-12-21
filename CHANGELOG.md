@@ -4,6 +4,13 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- **Static setup scanner (`scripts/scan_setup.py`, standard library only)**: scans a setup directory read-only for 16 security rules covering network calls, child processes, environment reads, dynamic code evaluation, `models.json` `"!command"` hooks, `mcp.json` servers, symlinks, forbidden or unexpected layout files, extra files under `hooks/`, unpinned or URL/git/tarball package installs, and dynamic `settings.json` writes. Supports pinned JSON allow-lists (no wildcards, stale waiver detection), `--json` output, and exit codes `0`, `1`, and `2`. Includes malicious and clean fixtures under `tests/fixtures/scan/`, unit tests in `tests/test_scan_setup.py`, and CI checks in the `python` job. Why: flags risky patterns before a maintainer reviews or runs a community setup.
+- **Security and review documentation (`README.md`)**: adds `Security model` (egress boundary, proxy key injection, hardening flags, hook scope, and capture proxy isolation), `Reviewing a submission` (scanner usage, allow-list rules, and manual checklist), updated `Limitations`, and a note on the diff columns in `Reading the numbers`. Why: documents both the protections of `0.3.0` and what remains out of scope.
+
 ## [0.2.0] - Unreleased
 
 ### Added

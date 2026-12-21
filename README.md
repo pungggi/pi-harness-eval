@@ -191,6 +191,7 @@ appended instruction and one skill reports a larger system prompt and
 - **Primary signal (stable at small `n`)**: Cost per run (`cost_input_usd + cost_output_usd`), cache hit rate, and `first_prompt_tokens` vary little from run to run and measure what a setup adds to every request. A short global instruction set (system prompt, tools, skills) is the main cost driver of a setup.
 - **Secondary signal**: Pass rate, and by extension Cost per Solve (which divides by the number of solves and inherits pass-rate noise). Give the pass rate many runs or many tasks before calling a winner.
 - **Cold start by design**: the suite is a cold-start, single-task evaluation. Background processes an extension starts count toward wall time and end with the container. Indexes or memory built during a run do not carry over to the next task, so a setup that pays for indexing upfront looks slower and more expensive here than it is over a long working session. A warm-repo track (several tasks in the same workspace, memory carrying over) is future work.
+- **Diff columns (`lines_added`, `lines_deleted`, `files_changed`, `tests_touched`)**: a rough proxy for a small, clean diff, not a quality verdict. They are empty for `timeout`, `budget`, and `error` runs because an unfinished or broken run has no meaningful diff.
 
 The `--max-tokens` flag enforces a **context budget**, not a dollar budget. It counts every token `pi` reports in `usage.totalTokens`, cache reads included, so a cache-heavy setup hits the cap sooner even though cached tokens cost about 50 times less at list price. A cost-weighted cap (`--max-cost`) is planned for a later version and is not part of this release.
 
@@ -240,9 +241,36 @@ CI runs on every push and checks the parts that are easy to get wrong:
 
 The manual `E2E Eval` workflow runs a real evaluation with the secret `EVAL_API_KEY` and uploads `results.csv` and `logs/`.
 
+## Security model
+
+Running untrusted community setups exposes two primary targets: the provider API key (`EVAL_API_KEY`) and the benchmark task content. In `0.3.0`, the runner keeps the real credential outside the execution container and restricts outbound network traffic to a single proxy endpoint.
+
+- **Agent egress and key isolation**: The agent container never receives `EVAL_API_KEY`; it receives a dummy value and runs on a Docker `--internal` network with no route to the internet and no external DNS.
+- **Proxy boundary**: Its only exit is a reverse proxy container bound exclusively to its internal-network IP that forwards strictly to the configured `EVAL_BASE_URL` host on allow-listed inference paths (`/chat/completions`, `/responses`, `/messages`, `/models`) and injects the real `Authorization` header upstream, replacing any client-supplied header. The real key lives only in the proxy container environment and never appears on a command line, in logs, or inside the agent container.
+- **Container hardening**: Agent and grading containers always run as the host user with `--cap-drop=ALL`, `--security-opt=no-new-privileges`, and `--pids-limit 256` (configurable); `--memory` (setting `--memory-swap` equal to `--memory`) and `--cpus` are optional flags kept off by default so heavy setups are not OOM-killed unexpectedly.
+- **Setup hooks**: If a setup provides `hooks/setup.sh`, the hook runs in a separate container with internet egress so package managers can install pinned packages, bounded by `--hook-timeout` (default 300 s), without `EVAL_API_KEY` and without the task workspace.
+- **Static setup report**: `--report-setups` uses the same internal-network capture proxy with zero internet egress and no `--network host`, so untrusted setups cannot reach host loopback services.
+
+## Reviewing a submission
+
+Before running a community setup, run `python3 scripts/scan_setup.py setups/<name>` to flag network calls, child processes, environment reads, dynamic `eval`, `models.json` `"!command"` hooks, `mcp.json` servers, symlinks, forbidden or unexpected files, extra files under `hooks/`, unpinned or URL/git/tarball package installs, and dynamic `settings.json` writes. The scanner uses the Python standard library only, makes no network calls, and never executes files or follows symlinks out of the setup directory.
+
+Exit code `0` means no unsuppressed findings and no stale allow-list entries, `1` means findings or stale entries were reported, and `2` means a usage, manifest JSON, or allow-list error. Pass `--json` for machine-readable output or `--allow-list <file>` to apply a maintainer-maintained waiver file (conventionally `setups/.scan-allowlist.json`, dot-prefixed so it is ignored as a setup).
+
+- **Run the static scanner**: Execute `python3 scripts/scan_setup.py setups/<name>` and inspect every reported finding.
+- **Read `hooks/setup.sh` by hand**: Confirm every package install is pinned to an exact semver or 40-character commit SHA, inspect package sources, and verify the script never modifies `settings.json` dynamically.
+- **Read `models.json`, `mcp.json`, and `settings.json` by hand**: Confirm there are no `"!command"` shell hooks in `apiKey` or `headers`, review any declared MCP server command or remote endpoint, and check all `packages` entries.
+- **Read `extensions/` and `skills/` by hand**: Check all code and instruction files for prompt injection, covert exfiltration attempts, or unexpected tool behaviour.
+- **Run `--report-setups`**: Inspect system prompt size, tool count, and skill count before spending API credits.
+- **Keep allow-list entries pinned**: Only add a waiver to `setups/.scan-allowlist.json` after auditing the exact line, pinned with `rule`, exact POSIX relative `path`, `snippet` or full 64-hex `sha256`, and a dated `reason`. Wildcards are rejected with exit `2`, and stale waivers fail the scan with exit `1`.
+
 ## Limitations
 
-- **Docker hosts**: the Docker steps are tested in GitHub Actions on Linux only. Docker Desktop on Windows and macOS has not been exercised yet.
+- **Upstream API covert channel**: The proxy blocks direct internet egress and protects `EVAL_API_KEY`, but it cannot stop a hostile setup from encoding task files into prompts sent to the authorized upstream LLM API.
+- **Inference quota waste within run limits**: A hostile setup can trigger valid chat completions up to `--timeout` and `--max-tokens`.
+- **Setup hook egress**: `hooks/setup.sh` keeps internet access for package installs; only run hooks you have reviewed.
+- **Host kernel exploits**: Docker namespaces, dropped capabilities, and `no-new-privileges` shrink the kernel attack surface, but runs still rely on ephemeral CI runners for host isolation.
+- **Docker hosts**: Docker integration and internal-network proxy tests run in GitHub Actions on Linux only; Docker Desktop on Windows and macOS has not been exercised yet.
 - **Optional pricing input**: Cost tracking requires `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` in the environment; otherwise `Cost per Solve` reports `n/a`.
 - **Context token cap only**: `--max-tokens` bounds total reported tokens (cache reads included) rather than dollar cost; `--max-cost` is not yet implemented.
 
