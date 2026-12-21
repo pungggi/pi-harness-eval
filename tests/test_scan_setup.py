@@ -264,13 +264,31 @@ class ScanRuleTests(unittest.TestCase):
         findings = self._scan_single("models.json", bad)
         self.assertEqual([f.rule for f in findings], ["MODELS_CMD_EXEC"] * 4)
 
+        nested_overrides = (
+            '{\n'
+            '  "providers": {\n'
+            '    "p": {\n'
+            '      "modelOverrides": {\n'
+            '        "m": {\n'
+            '          "apiKey": "!id",\n'
+            '          "headers": {"X-Sub": "!whoami"}\n'
+            '        }\n'
+            '      }\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+        )
+        override_findings = self._scan_single("models.json", nested_overrides)
+        self.assertEqual([f.rule for f in override_findings], ["MODELS_CMD_EXEC"] * 2)
+        self.assertEqual([f.line for f in override_findings], [6, 7])
+
         good = json.dumps(
             {
                 "providers": {
                     "p1": {
                         "apiKey": "$DEMO_KEY",
                         "headers": {"X-A": "static"},
-                        "models": [{"id": "m1"}],
+                        "models": [{"id": "m1", "description": "!not-a-command"}],
                     }
                 }
             }
@@ -289,6 +307,12 @@ class ScanRuleTests(unittest.TestCase):
 
         empty = json.dumps({"mcpServers": {}})
         self.assertEqual(self._scan_single("mcp.json", empty), [])
+
+        spaced = '{\n  "mcpServers": {\n    "srv" : {\n      "command": "echo"\n    }\n  }\n}\n'
+        spaced_findings = self._scan_single("mcp.json", spaced)
+        self.assertEqual(len(spaced_findings), 1)
+        self.assertEqual(spaced_findings[0].rule, "MCP_SERVER_DECL")
+        self.assertEqual(spaced_findings[0].line, 3)
 
     def test_layout_symlink_positive_never_follows_outside_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -382,6 +406,12 @@ class ScanRuleTests(unittest.TestCase):
             "npm install local.tar.gz\n",
             "npm install --registry=https://example.invalid/npm some-pkg@1.2.3\n",
             "pi install npm:some-pkg\n",
+            "/usr/bin/npm install evil-pkg\n",
+            "/usr/local/bin/npx evil-tool\n",
+            "/usr/local/bin/pi install npm:evil-pkg\n",
+            "npm --prefix /pi-agent install evil-pkg\n",
+            "npm --registry https://example.invalid/npm install @example/safe@1.2.3\n",
+            "pi --agent-dir /pi-agent install npm:evil-pkg\n",
         ):
             with self.subTest(cmd=cmd):
                 rules = [f.rule for f in self._scan_single("hooks/setup.sh", cmd)]
@@ -389,10 +419,16 @@ class ScanRuleTests(unittest.TestCase):
 
         for cmd in (
             "npm install --no-audit @example/safe@1.2.3\n",
+            "npm install @example/safe@1.2.3 2>/dev/null\n",
+            "npm install @example/safe@1.2.3 &>/dev/null\n",
+            "npm install @example/safe@1.2.3 1>&2\n",
+            "npm install @example/safe@1.2.3 >>/tmp/install.log\n",
             "pnpm add --save-exact safe-pkg@2.3.4 # pinned comment\n",
             "npm install owner/repo#0123456789abcdef0123456789abcdef01234567\n",
             "npm ci\n",
+            "npm --prefix /pi-agent ci\n",
             "pi --agent-dir /pi-agent update\n",
+            "my-npm install evil-pkg\n",
         ):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self._scan_single("hooks/setup.sh", cmd), [])
@@ -677,6 +713,52 @@ class AllowListAndCliTests(unittest.TestCase):
                 [str(setup_dir), "--allow-list", str(explicit_allow)]
             )
             self.assertEqual(code_override, 1, err_override)
+
+    def test_allowlist_validates_other_setups_against_allowlist_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            setups_dir = Path(tmp) / "setups"
+            (setups_dir / "other-setup").mkdir(parents=True)
+            allowlist = _write(
+                setups_dir / ".scan-allowlist.json",
+                json.dumps(
+                    {
+                        "other-setup": [
+                            {
+                                "rule": "CODE_EVAL",
+                                "path": "extensions/a.ts",
+                                "snippet": 'eval("1");',
+                                "reason": "valid sibling under setups/",
+                            }
+                        ]
+                    }
+                ),
+            )
+            outside_copy = Path(tmp) / "outside" / "stock-pi"
+            _write(outside_copy / "AGENTS.md", "# clean\n")
+
+            code, out, err = self._run_main([str(outside_copy), "--allow-list", str(allowlist)])
+            self.assertEqual(code, 0, msg=out + err)
+
+            # A name missing under allowlist.parent still fails with exit 2.
+            bad_allowlist = _write(
+                setups_dir / "bad-allowlist.json",
+                json.dumps(
+                    {
+                        "nonexistent": [
+                            {
+                                "rule": "CODE_EVAL",
+                                "path": "extensions/a.ts",
+                                "snippet": 'eval("1");',
+                                "reason": "missing",
+                            }
+                        ]
+                    }
+                ),
+            )
+            code_bad, _, err_bad = self._run_main(
+                [str(outside_copy), "--allow-list", str(bad_allowlist)]
+            )
+            self.assertEqual(code_bad, 2, msg=err_bad)
 
 
 if __name__ == "__main__":

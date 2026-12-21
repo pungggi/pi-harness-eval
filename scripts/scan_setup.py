@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import stat
@@ -60,11 +61,8 @@ DISALLOWED_SPEC_RE = re.compile(
     r"https?://|\bgit:|\bgit\+|\bgithub:|\.tgz\b|\.tar\.gz\b|@latest\b|[~^]",
     re.IGNORECASE,
 )
-HOOK_PKG_CMD_RE = re.compile(
-    r"(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|dlx|x)\b|\bnpx\b|\bpi\s+install\b"
-)
 SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|])\s*")
-SHELL_REDIRECT_RE = re.compile(r"^(?:>>?|2>>?|&>|1>&2|2>&1)$")
+SHELL_REDIRECT_RE = re.compile(r"^(?:\d*(?:>>?|>&(?:\d+|-)|<)|&>>?)")
 PKG_VALUE_FLAGS: frozenset[str] = frozenset({
     "--prefix",
     "--dir",
@@ -76,10 +74,29 @@ PKG_VALUE_FLAGS: frozenset[str] = frozenset({
     "--globalconfig",
     "--registry",
     "--tag",
+    "--agent-dir",
     "-C",
     "-c",
     "-p",
 })
+PKG_CMD_VERBS: dict[str, frozenset[str]] = {
+    "npm": frozenset({"install", "i", "add", "dlx", "x"}),
+    "pnpm": frozenset({"install", "i", "add", "dlx", "x"}),
+    "yarn": frozenset({"install", "i", "add", "dlx", "x"}),
+    "bun": frozenset({"install", "i", "add", "dlx", "x"}),
+    "pi": frozenset({"install"}),
+}
+_OPT_VALUE_FLAG_RE = "|".join(
+    re.escape(flag) for flag in sorted(PKG_VALUE_FLAGS, key=len, reverse=True)
+)
+_PRE_VERB_FLAGS_RE = (
+    rf"(?:\s+(?:(?:{_OPT_VALUE_FLAG_RE})\s+\S+|(?!{_OPT_VALUE_FLAG_RE}(?:\s|$))-\S+))*"
+)
+HOOK_PKG_CMD_RE = re.compile(
+    rf"(?:^|[\s/'\"])(?:(?:npm|pnpm|yarn|bun)['\"]?{_PRE_VERB_FLAGS_RE}\s+(?:install|i|add|dlx|x)\b"
+    rf"|npx['\"]?(?=\s|$)"
+    rf"|pi['\"]?{_PRE_VERB_FLAGS_RE}\s+install\b)"
+)
 WILDCARD_RE = re.compile(r"[*?]")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 ALLOWED_ALLOWLIST_KEYS: frozenset[str] = frozenset({
@@ -405,29 +422,52 @@ def _tokenize_shell_segment(segment: str) -> list[str]:
         return segment.split()
 
 
+def _skip_pre_verb_flags(tokens: list[str], start_idx: int) -> tuple[int, list[str]]:
+    """Skip global flags between a package command and its subcommand verb."""
+    pre_specs: list[str] = []
+    idx = start_idx
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--" or not tok.startswith("-"):
+            break
+        if tok in PKG_VALUE_FLAGS:
+            if idx + 1 < len(tokens) and DISALLOWED_SPEC_RE.search(tokens[idx + 1]):
+                pre_specs.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if "=" in tok and DISALLOWED_SPEC_RE.search(tok.split("=", 1)[1]):
+            pre_specs.append(tok)
+        idx += 1
+    return idx, pre_specs
+
+
+def _find_pkg_specs_start(tokens: list[str]) -> tuple[int, list[str]]:
+    """Locate the first argument index after a package-manager install verb."""
+    for idx, token in enumerate(tokens):
+        cmd = posixpath.basename(token)
+        if cmd == "npx":
+            return idx + 1, []
+        verbs = PKG_CMD_VERBS.get(cmd)
+        if verbs is None:
+            continue
+        verb_idx, pre_specs = _skip_pre_verb_flags(tokens, idx + 1)
+        if verb_idx < len(tokens) and tokens[verb_idx] in verbs:
+            return verb_idx + 1, pre_specs
+    return -1, []
+
+
 def _extract_pkg_specs_from_command(segment: str) -> list[str]:
     """Return positional package spec arguments from a package-manager command segment."""
     tokens = _tokenize_shell_segment(segment)
-    specs: list[str] = []
-    match_idx = -1
-    for idx, token in enumerate(tokens):
-        if token == "npx":
-            match_idx = idx + 1
-            break
-        if token in {"npm", "pnpm", "yarn", "bun"} and idx + 1 < len(tokens):
-            if tokens[idx + 1] in {"install", "i", "add", "dlx", "x"}:
-                match_idx = idx + 2
-                break
-        if token == "pi" and idx + 1 < len(tokens) and tokens[idx + 1] == "install":
-            match_idx = idx + 2
-            break
+    match_idx, pre_specs = _find_pkg_specs_start(tokens)
     if match_idx < 0:
-        return specs
+        return []
 
+    specs = list(pre_specs)
     idx = match_idx
     while idx < len(tokens):
         tok = tokens[idx]
-        if SHELL_REDIRECT_RE.match(tok) or tok.startswith(">"):
+        if SHELL_REDIRECT_RE.match(tok):
             break
         if tok.startswith("#"):
             break
@@ -506,39 +546,87 @@ def _find_line_for_needle(lines: list[str], needle: str, start_idx: int = 0) -> 
     return 1, ""
 
 
-def _check_models_node(
-    node: dict[str, Any],
+def _find_line_for_json_key(
+    lines: list[str], key: str, start_idx: int = 0
+) -> tuple[int, str]:
+    """Locate the 1-based line declaring JSON object *key*, allowing spaces before ':'."""
+    pattern = re.compile(rf"{re.escape(json.dumps(key))}\s*:")
+    for idx in range(start_idx, len(lines)):
+        if pattern.search(lines[idx]):
+            return idx + 1, lines[idx].strip()
+    if lines:
+        return 1, lines[0].strip()
+    return 1, ""
+
+
+def _record_models_cmd_exec(
+    val: str,
     rel_path: str,
     lines: list[str],
     file_sha256: str,
     findings: list[Finding],
     seen_starts: dict[str, int],
 ) -> None:
-    def record(val: str) -> None:
-        needle = json.dumps(val)
-        start = seen_starts.get(needle, 0)
-        line_no, snippet = _find_line_for_needle(lines, needle, start)
-        seen_starts[needle] = line_no
-        findings.append(
-            Finding(
-                rule="MODELS_CMD_EXEC",
-                severity=RULE_SEVERITIES["MODELS_CMD_EXEC"],
-                path=rel_path,
-                line=line_no,
-                message='models.json declares "!command" shell execution',
-                snippet=snippet,
-                sha256=file_sha256,
-            )
+    needle = json.dumps(val)
+    start = seen_starts.get(needle, 0)
+    line_no, snippet = _find_line_for_needle(lines, needle, start)
+    seen_starts[needle] = line_no
+    findings.append(
+        Finding(
+            rule="MODELS_CMD_EXEC",
+            severity=RULE_SEVERITIES["MODELS_CMD_EXEC"],
+            path=rel_path,
+            line=line_no,
+            message='models.json declares "!command" shell execution',
+            snippet=snippet,
+            sha256=file_sha256,
         )
+    )
 
-    api_key = node.get("apiKey")
-    if isinstance(api_key, str) and api_key.startswith("!"):
-        record(api_key)
-    headers = node.get("headers")
-    if isinstance(headers, dict):
-        for value in headers.values():
-            if isinstance(value, str) and value.startswith("!"):
-                record(value)
+
+def _walk_models_value(
+    node: Any,
+    rel_path: str,
+    lines: list[str],
+    file_sha256: str,
+    findings: list[Finding],
+    seen_starts: dict[str, int],
+    *,
+    in_headers: bool = False,
+) -> None:
+    """Recursively flag '!command' strings in apiKey or headers values at any depth."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if (key == "apiKey" or in_headers) and isinstance(value, str) and value.startswith("!"):
+                _record_models_cmd_exec(value, rel_path, lines, file_sha256, findings, seen_starts)
+            elif key == "headers" and isinstance(value, dict):
+                _walk_models_value(
+                    value, rel_path, lines, file_sha256, findings, seen_starts, in_headers=True
+                )
+            elif isinstance(value, (dict, list)):
+                _walk_models_value(
+                    value,
+                    rel_path,
+                    lines,
+                    file_sha256,
+                    findings,
+                    seen_starts,
+                    in_headers=in_headers,
+                )
+    elif isinstance(node, list):
+        for item in node:
+            if in_headers and isinstance(item, str) and item.startswith("!"):
+                _record_models_cmd_exec(item, rel_path, lines, file_sha256, findings, seen_starts)
+            elif isinstance(item, (dict, list)):
+                _walk_models_value(
+                    item,
+                    rel_path,
+                    lines,
+                    file_sha256,
+                    findings,
+                    seen_starts,
+                    in_headers=in_headers,
+                )
 
 
 def _scan_models_json(rel_path: str, text: str, file_sha256: str) -> list[Finding]:
@@ -548,26 +636,7 @@ def _scan_models_json(rel_path: str, text: str, file_sha256: str) -> list[Findin
     lines = text.splitlines()
     findings: list[Finding] = []
     seen_starts: dict[str, int] = {}
-
-    providers = data.get("providers")
-    if isinstance(providers, dict):
-        for provider in providers.values():
-            if not isinstance(provider, dict):
-                continue
-            _check_models_node(provider, rel_path, lines, file_sha256, findings, seen_starts)
-            models = provider.get("models")
-            if isinstance(models, list):
-                for model in models:
-                    if isinstance(model, dict):
-                        _check_models_node(
-                            model, rel_path, lines, file_sha256, findings, seen_starts
-                        )
-
-    overrides = data.get("modelOverrides")
-    if isinstance(overrides, dict):
-        for override in overrides.values():
-            if isinstance(override, dict):
-                _check_models_node(override, rel_path, lines, file_sha256, findings, seen_starts)
+    _walk_models_value(data, rel_path, lines, file_sha256, findings, seen_starts)
     return findings
 
 
@@ -586,8 +655,7 @@ def _scan_mcp_json(rel_path: str, text: str, file_sha256: str) -> list[Finding]:
     lines = text.splitlines()
     findings: list[Finding] = []
     for name, _cfg in entries:
-        needle = f"{json.dumps(name)}:"
-        line_no, snippet = _find_line_for_needle(lines, needle)
+        line_no, snippet = _find_line_for_json_key(lines, name)
         findings.append(
             Finding(
                 rule="MCP_SERVER_DECL",
@@ -844,7 +912,7 @@ def load_allowlist(allowlist_path: Path, setup_dir: Path) -> list[AllowListEntry
         raise ScannerError("Allow-list root must be a JSON object keyed by setup name")
 
     target_name = setup_dir.name
-    setups_parent = setup_dir.parent
+    setups_parent = Path(os.path.abspath(allowlist_path)).parent
     parsed: dict[str, list[AllowListEntry]] = {}
     for setup_name, raw_entries in data.items():
         if not isinstance(setup_name, str) or not setup_name.strip():
