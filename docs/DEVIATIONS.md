@@ -244,15 +244,18 @@ Additions found during implementation are merged into this list.
 - **What**: adds a standard-library static scanner checking 16 rules across
   JS/TS, shell, Python, `models.json`, `mcp.json`, `settings.json`, symlinks,
   and directory layout, with `--allow-list` (aliased as `--allowlist`) and
-  `--json`. Wildcards, unknown rule or setup names, missing pins, and malformed
-  JSON exit `2`; unsuppressed findings and stale waivers exit `1`.
+  `--json`. When no flag is passed, a sibling `.scan-allowlist.json` (such as
+  `setups/.scan-allowlist.json`) is loaded automatically if present; an explicit
+  flag overrides it. Wildcards, unknown rule or setup names, missing pins, and
+  malformed JSON exit `2`; unsuppressed findings and stale waivers exit `1`.
 - **Why**: maintainer decision to expand the minimum rule set from the plan so
-  real bypasses (dynamic `import()`, `globalThis["fetch"]`,
-  `process.getBuiltinModule`, Python networking and subprocess imports,
-  `models.json` `"!command"` hooks, `mcp.json` servers, symlinks, unpinned
-  URL/git/tarball specs across package managers, and dynamic `settings.json`
-  writes) are flagged while avoiding named false positives (`obj.fetch(`,
-  `regex.exec(`, bare `nc` in JS/TS).
+  real bypasses (dynamic `import()`, `globalThis.fetch(`,
+  `globalThis["fetch"]`, `Function(`, `process.getBuiltinModule`, Python
+  networking and subprocess imports, `models.json` `"!command"` hooks,
+  `mcp.json` servers, symlinks, Windows NTFS junctions including on Python
+  3.11, unpinned URL/git/tarball specs across package managers, and dynamic
+  `settings.json` writes) are flagged while avoiding named false positives
+  (`obj.fetch(`, `regex.exec(`, bare `nc` in JS/TS).
 - **Evidence**: `docs/DESIGN-security.md` section 7;
   `tests/test_scan_setup.py` covers positive and negative cases for every rule,
   allow-list pinning, wildcard rejection, stale detection, JSON output, and
@@ -268,7 +271,9 @@ Additions found during implementation are merged into this list.
   `settings.json`, `extensions/`, and `skills/` before execution. Waivers live
   outside every setup directory in `setups/.scan-allowlist.json`, pinned by
   rule, exact POSIX relative path, snippet or file SHA-256 (symlink target
-  SHA-256 for symlinks), and a dated reason.
+  SHA-256 for symlinks), and a dated reason. CI scans every directory under
+  `setups/` with the default allow-list and summarizes any diff to
+  `setups/.scan-allowlist.json` in the job summary.
 - **Why**: maintainer decision to treat static scanning as a triage aid rather
   than a standalone gate, keeping every waiver auditable and preventing dead
   waivers from accumulating silently.

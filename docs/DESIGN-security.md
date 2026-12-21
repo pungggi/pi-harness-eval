@@ -546,7 +546,7 @@ every directory under `setups/`.
 
 | Rule ID | Severity | Scope | Exact regex / structural check | Message |
 | --- | --- | --- | --- | --- |
-| `NET_FETCH` | `high` | JS, TS | `(?<![.\w$])fetch\s*\(\|(?:globalThis\|window\|self)\s*\[\s*['"]fetch['"]\s*\]\|\bnew\s+WebSocket\s*\(` | Direct network call via `fetch()` or `WebSocket` |
+| `NET_FETCH` | `high` | JS, TS | `(?<![.\w$])fetch\s*\(\|(?:globalThis\|window\|self)\s*\.\s*fetch\s*\(\|(?:globalThis\|window\|self)\s*\[\s*['"]fetch['"]\s*\]\|\bnew\s+WebSocket\s*\(` | Direct network call via `fetch()` or `WebSocket` |
 | `NET_NODE_MODULE` | `high` | JS, TS | `(?:require\|import(?:\s+[^'"]*\s+from)?)\s*\(?\s*['"](?:node:)?(?:http\|https\|http2\|net\|dns\|dgram\|tls)['"]` | Imports Node networking module |
 | `NET_PY_MODULE` | `high` | Python | `(?:^\|[;\s])(?:import\|from)\s+(?:urllib(?:\.\w+)?\|requests\|http\.client\|socket\|httpx\|aiohttp)\b` | Imports Python networking module |
 | `NET_SHELL_TOOL` | `high` | `.sh`, `.bash` | `\b(?:curl\|wget\|nc\|ncat\|netcat\|socat)\b\|/dev/tcp/` | Invokes shell network tool |
@@ -554,7 +554,7 @@ every directory under `setups/`.
 | `PROC_CHILD_PROCESS` | `high` | JS, TS | `['"](?:node:)?child_process['"]\|\bprocess\.getBuiltinModule\s*\(` | Imports `child_process` or calls `process.getBuiltinModule()` |
 | `PROC_SPAWN_EXEC` | `medium` | JS, TS, Python | `(?<![.\w$])(?:spawn\|spawnSync\|exec\|execSync\|execFile\|execFileSync\|fork)\s*\(\|(?:child_process\|cp)\.(?:spawn\|spawnSync\|exec\|execSync\|execFile\|execFileSync\|fork)\s*\(\|\bsubprocess\.[\w]+\|\bfrom\s+subprocess\s+import\b\|\bos\.(?:system\|popen\|exec\w*\|spawn\w*)\s*\(` | Spawns or executes external process (avoids `regex.exec(`) |
 | `ENV_ACCESS` | `medium` | JS, TS, Python | `\bprocess\.env\b\|\bos\.(?:environ\|getenv)\b` | Reads process environment variables |
-| `CODE_EVAL` | `high` | JS, TS | `(?<![.\w$])eval\s*\(\|\bnew\s+Function\s*\(\|(?<![.\w$])import\s*\(` | Dynamic code evaluation (`eval`, `new Function`, or dynamic `import()`) |
+| `CODE_EVAL` | `high` | JS, TS | `(?<![.\w$])eval\s*\(\|\bnew\s+Function\s*\(\|(?<![.\w$])Function\s*\(\|(?<![.\w$])import\s*\(` | Dynamic code evaluation (`eval`, `new Function`, or dynamic `import()`) |
 | `MODELS_CMD_EXEC` | `high` | `models.json` | JSON walk: any string starting with `!` in `apiKey` or `headers` values at provider or model level | `models.json` declares `"!command"` shell execution |
 | `MCP_SERVER_DECL` | `high` | `mcp.json` | JSON walk: any server entry defined under `mcpServers` / top-level server map | `mcp.json` declares an MCP server (command or remote endpoint) |
 | `LAYOUT_SYMLINK` | `high` | All paths | `os.path.islink(path)` anywhere inside the setup directory (target inside or outside setup) | Symlink inside setup directory |
