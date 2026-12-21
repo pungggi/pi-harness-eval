@@ -15,12 +15,13 @@ beyond the repository itself.
 - **Symlink escape guard in `docker/eval-agent.sh`**: Rejects any symlink whose `realpath -m` target is neither `/pi-setup` nor under `/pi-setup/`, blocking sibling prefix tricks such as `/pi-setup-evil`.
 - **Appended CSV diff metrics (20 columns)**: Added `lines_added`, `lines_deleted`, `files_changed`, and `tests_touched` after `compactions`, computed with the Python standard library before grading and left empty for `timeout`, `budget`, `invalid`, and `error` rows. The reader accepts 8-, 11-, 13-, 15-, 16-, and 20-column files.
 - **Workflow inputs and CI proofs**: Added `pids_limit`, `memory`, `cpus`, and `hook_timeout` inputs to `.github/workflows/e2e.yml`, added `node --check /usr/local/bin/eval-proxy.mjs` to the `docker` job of `.github/workflows/ci.yml`, and added Docker integration tests proving no egress, DNS behaviour, proxy refusals, header stripping, key injection, chunked requests, SSE streaming, error pass-through, capture bounds, and hardening compatibility.
+- **Static setup scanner (`scripts/scan_setup.py`, standard library only)**: scans a setup directory read-only for 16 security rules covering network calls, child processes, environment reads, dynamic code evaluation, `models.json` `"!command"` hooks, `mcp.json` servers, symlinks, forbidden or unexpected layout files, extra files under `hooks/`, unpinned or URL/git/tarball package installs, and dynamic `settings.json` writes. Supports pinned JSON allow-lists (no wildcards, stale waiver detection), `--json` output, and exit codes `0`, `1`, and `2`. Includes malicious and clean fixtures under `tests/fixtures/scan/`, unit tests in `tests/test_scan_setup.py`, and CI checks in the `python` job. Why: flags risky patterns before a maintainer reviews or runs a community setup.
+- **Security and review documentation (`README.md`)**: adds `Security model` (egress boundary, proxy key injection, hardening flags, hook scope, and capture proxy isolation), `Reviewing a submission` (scanner usage, allow-list rules, and manual checklist), updated `Limitations`, and a note on the diff columns in `Reading the numbers`. Why: documents both the protections of `0.3.0` and what remains out of scope.
 
 ### Changed
 
 - **Key isolation for agent and preflight containers**: `EVAL_API_KEY` inside agent and preflight containers is now the dummy value `eval-proxy-dummy`, while `models.json` points at `http://eval-proxy:8080<base_path>`. The real key reaches only the proxy container via `-e EVAL_API_KEY`.
 - **Dry-run output**: `--dry-run` now prints the redacted internal network creation, proxy startup, `bridge` connect, teardown, and hardened container commands.
-
 ## [0.2.0] - Unreleased
 
 ### Added

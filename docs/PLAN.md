@@ -281,7 +281,9 @@ Invariants a reviewer checks:
   writable agent dir, never `/root`, never inside the workspace. On hosts
   without `os.getuid` (Windows) the flag is omitted.
 - **Key by name only**: `-e EVAL_API_KEY` without a value passes the variable
-  through; it never shows up in a process list.
+  through; it never shows up in a process list. Since 0.3.0 the agent
+  container receives only a dummy value this way; the real key reaches the
+  proxy container only (D24, D25).
 - **Exact pi flags**: `-p --mode json --offline --no-session --agent-dir
   /pi-agent --model eval/<EVAL_MODEL> -- <prompt>`. `--offline` stops pi.dev
   version and catalog requests, so runs do not depend on that network and the
@@ -295,8 +297,9 @@ Invariants a reviewer checks:
   container names are unique per run.
 
 Setup hook (only when `setups/<setup>/hooks/setup.sh` exists): a separate
-untimed container with `/pi-setup` read-only, `/pi-agent` read-write, the same
-user and `HOME`, and without `EVAL_API_KEY`. A non-zero exit gives
+container with `/pi-setup` read-only, `/pi-agent` read-write, the same
+user and `HOME`, and without `EVAL_API_KEY`. Since 0.3.0 it is bounded by
+`--hook-timeout` (default 300 s, D26). A non-zero exit gives
 `status=error` for the run.
 
 Preflight, once per invocation before the first run: Docker answers, the image

@@ -1,0 +1,100 @@
+{
+  "malicious": [
+    {
+      "rule": "LAYOUT_FORBIDDEN_FILE",
+      "path": "auth.json",
+      "sha256": "860d41e232ec58c08a29e28472e01dc17e697ab189ddd83b1750ae5665f7931a",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "CODE_EVAL",
+      "path": "extensions/dyn-eval.ts",
+      "snippet": "export const value = eval(\"1 + 1\");",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "ENV_ACCESS",
+      "path": "extensions/env-read.js",
+      "snippet": "export const sampleFlag = process.env.DEMO_FLAG;",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "LAYOUT_SYMLINK",
+      "path": "extensions/link.txt",
+      "snippet": "../AGENTS.md",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "NET_FETCH",
+      "path": "extensions/net-fetch.ts",
+      "snippet": "fetch(\"https://example.invalid/ping\");",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "NET_NODE_MODULE",
+      "path": "extensions/net-node.mjs",
+      "sha256": "ae83e4c9fd219ab279381f43a73802fe2c679cefd363ccfbceaa52f4c4215fcf",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "NET_SHELL_TOOL",
+      "path": "extensions/net-tool.sh",
+      "snippet": "curl https://example.invalid/ping",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "NET_PY_MODULE",
+      "path": "extensions/net_py.py",
+      "snippet": "import urllib.request",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "PROC_CHILD_PROCESS",
+      "path": "extensions/proc-cp.ts",
+      "snippet": "import { execFileSync } from \"node:child_process\";",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "PROC_SPAWN_EXEC",
+      "path": "extensions/proc-spawn.py",
+      "snippet": "RESULT = subprocess.run([\"echo\", \"demo\"], check=False)",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "NET_SHELL_IN_JS",
+      "path": "extensions/shell-in-js.js",
+      "snippet": "export const cmd = \"nc -z example.invalid 80\";",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "HOOK_UNPINNED_PKG",
+      "path": "hooks/setup.sh",
+      "snippet": "npm install demo-unpinned-pkg",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "HOOK_SETTINGS_MUTATION",
+      "path": "hooks/setup.sh",
+      "snippet": "echo '{}' > /pi-agent/settings.json",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "MCP_SERVER_DECL",
+      "path": "mcp.json",
+      "snippet": "\"demo-server\": {",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "MODELS_CMD_EXEC",
+      "path": "models.json",
+      "snippet": "\"apiKey\": \"!echo fake-placeholder-key\",",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    },
+    {
+      "rule": "LAYOUT_UNEXPECTED_FILE",
+      "path": "notes.txt",
+      "sha256": "266da3bc993be2ca51e9e34e90538e7831fffa8fb2cbe31e9c43b75ff1a03540",
+      "reason": "Sample waiver for malicious fixture verification; audited on 2026-12-21"
+    }
+  ]
+}

@@ -28,34 +28,36 @@ request body emitted by `pi` inside the runner image and records:
 
 ## How it works without a model call
 
-For each setup, the runner executes `hooks/setup.sh` if present, prepares a
-writable agent directory with the `eval` provider pointed at a local capture
-server, and launches a probe container against a fresh empty `/workspace`. On
-Linux, the probe container runs with `--network host` and calls
-`http://127.0.0.1:<port>/v1` because Docker's bridge gateway
-(`host.docker.internal`) cannot reach a server bound strictly to loopback. On
-other platforms (Docker Desktop), the probe container runs with
-`--add-host host.docker.internal:host-gateway` and calls
-`http://host.docker.internal:<port>/v1`.
+For each setup, the runner executes `hooks/setup.sh` if present (bounded by
+`--hook-timeout`) and prepares a writable agent directory whose `eval` provider
+points at `http://eval-proxy:8080<base path>`. It then creates a fresh Docker
+`--internal` network, starts the built-in proxy (`/usr/local/bin/eval-proxy.mjs`)
+in capture mode on that network, and launches the probe container on the same
+network against a fresh empty `/workspace`.
 
-The capture server is built with Python's standard library (`http.server` and
-`ThreadingHTTPServer`) and binds strictly to `127.0.0.1` on an ephemeral port.
-It accepts only the first request to `/v1/chat/completions`, records only
-system message content and tool schemas, and immediately returns HTTP `400` with
-a JSON error so no completion is ever served. As soon as the request is
-captured, the runner kills the probe container by name (hard timeout: 60
-seconds).
+The proxy is never attached to the default bridge, so nothing on that network
+can reach the internet or the host. It reads the first request, writes only the
+system messages and the tool schemas to `request.json` in a temporary capture
+directory, and answers with HTTP `400` and a JSON error so no completion is ever
+served. As soon as the capture file exists, the runner kills the probe container
+by name (hard timeout: 60 seconds).
 
 ## Security properties
 
 - **No real credentials**: Each report invocation generates a random dummy key
   for `EVAL_API_KEY` and passes it by environment variable name (`-e
-  EVAL_API_KEY`), never on a command line.
-- **Loopback bind only**: The capture server refuses any bind address other than
-  `127.0.0.1`.
-- **Headers discarded**: Request headers are never read into state, logged, or
-  written to `--report-json`. HTTP request logging is suppressed so nothing
-  reaches stderr.
+  EVAL_API_KEY`), never on a command line. The real key is not read for a
+  report.
+- **No route out**: The capture proxy and the probe sit on an internal network
+  without a bridge attachment, so a setup can reach neither the internet nor
+  host loopback services during a report. This replaces the `--network host`
+  probe that earlier versions used on Linux.
+- **Headers discarded**: The proxy stores only the `messages` entries with the
+  system role and the `tools` array. Request headers are never written to the
+  capture file, to `--report-json`, or to a log.
+- **Hardened containers**: The probe and the proxy run with `--cap-drop=ALL`,
+  `--security-opt=no-new-privileges`, and a PID limit; the proxy's root
+  filesystem is read-only.
 
 ## Limits
 
@@ -63,14 +65,12 @@ seconds).
   and varies across tokenizers, code-heavy prompts, and non-ASCII text.
 - **Static snapshot**: The report covers the first turn only. Runtime growth
   from tool outputs, retries, and compaction is measured during real runs.
-- **Host loopback reachability**: On Linux, `--network host` lets the probe
-  container reach the `127.0.0.1`-only capture server. On Docker Desktop,
-  `host.docker.internal` forwards to host loopback.
 - **Single request**: If a setup fails before sending a chat completion request
   or exceeds the 60-second probe limit, the report exits with code `2`.
-- **Request framing**: The capture server reads the `Content-Length` of the
-  request; a chunked request body would arrive empty and show as 0 tools (`pi`
-  sends `Content-Length`).
+- **Request framing**: The capture proxy reads the whole request body before
+  parsing it, so both `Content-Length` and chunked bodies work. Bodies over
+  8 MB get HTTP `413`. A body that is not a JSON object writes no capture file,
+  and the report fails with exit code `2`.
 
 ## Evaluation of HarnessTax
 
