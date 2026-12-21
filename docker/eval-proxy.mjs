@@ -163,11 +163,20 @@ function sanitizeLogPath(raw) {
   return clean.slice(0, MAX_LOG_PATH_LEN);
 }
 
+function sanitizeLogMethod(method) {
+  return String(method || "UNKNOWN").replace(/[^A-Z0-9_-]/gi, "?").slice(0, 16);
+}
+
+function logStart(method, reqPath) {
+  process.stderr.write(
+    `${new Date().toISOString()} ${sanitizeLogMethod(method)} ${sanitizeLogPath(reqPath)} START\n`,
+  );
+}
+
 function logAccess(method, reqPath, status, startMs, bytesOut) {
   const durMs = Math.round(Date.now() - startMs);
-  const safeMethod = String(method || "UNKNOWN").replace(/[^A-Z0-9_-]/gi, "?").slice(0, 16);
   process.stderr.write(
-    `${new Date().toISOString()} ${safeMethod} ${sanitizeLogPath(reqPath)} ${status} ${durMs}ms ${bytesOut}B\n`,
+    `${new Date().toISOString()} ${sanitizeLogMethod(method)} ${sanitizeLogPath(reqPath)} ${status} ${durMs}ms ${bytesOut}B\n`,
   );
 }
 
@@ -472,6 +481,8 @@ const server = http.createServer((req, res) => {
     sendJson(res, 403, { error: "path not allowed" }, method, normalizedPath, startMs, logOnce);
     return;
   }
+
+  logStart(method, normalizedPath);
 
   if (MODE === "capture") {
     handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPath, startMs, logOnce);
