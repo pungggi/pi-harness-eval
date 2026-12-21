@@ -90,6 +90,64 @@ class DockerSetupReportTests(unittest.TestCase):
             )
             self.assertEqual(leftover_n.stdout.strip(), "", f"Leftover networks: {leftover_n.stdout}")
 
+    def test_report_setups_thinking_mode_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env.pop("EVAL_API_KEY", None)
+
+            for label, extra_args, expected_cell, expected_thinking in (
+                ("default", [], "| - |", None),
+                ("enabled", ["--thinking-mode", "enabled"], "| enabled |", {"type": "enabled"}),
+            ):
+                with self.subTest(thinking_mode=label):
+                    report_json = Path(tmp) / f"report_{label}.json"
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(REPO_ROOT / "eval_runner.py"),
+                            "--report-setups",
+                            "--report-json",
+                            str(report_json),
+                            "--image",
+                            BASE_IMAGE,
+                            "--setups-dir",
+                            str(FIXTURES_SETUPS),
+                            "--setups",
+                            "stock-pi",
+                            *extra_args,
+                        ],
+                        cwd=tmp,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("| Thinking |", proc.stdout)
+                    self.assertIn(expected_cell, proc.stdout)
+                    data = json.loads(report_json.read_text(encoding="utf-8"))
+                    entry = data["setups"][0]
+                    if expected_thinking is None:
+                        self.assertNotIn("thinking", entry)
+                    else:
+                        self.assertEqual(entry.get("thinking"), expected_thinking)
+
+            leftover_c = subprocess.run(
+                ["docker", "ps", "-a", "--filter", "name=pi-eval-", "--format", "{{.Names}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(leftover_c.stdout.strip(), "", f"Leftover containers: {leftover_c.stdout}")
+            leftover_n = subprocess.run(
+                ["docker", "network", "ls", "--filter", "name=pi-eval-net-", "--format", "{{.Name}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(leftover_n.stdout.strip(), "", f"Leftover networks: {leftover_n.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

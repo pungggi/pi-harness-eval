@@ -1074,6 +1074,136 @@ class ModelsJsonAndSecurityTests(unittest.TestCase):
             self.assertEqual(eval_p["apiKey"], "$EVAL_API_KEY")
             self.assertEqual(eval_p["models"][0]["id"], "my-model")
 
+    def test_thinking_mode_models_doc_and_template_merge(self) -> None:
+        default_doc = eval_runner.build_eval_models_doc("http://eval-proxy:8080/v1", "m1")
+        self.assertNotIn("samplingParams", default_doc["providers"]["eval"]["models"][0])
+
+        enabled_doc = eval_runner.build_eval_models_doc(
+            "http://eval-proxy:8080/v1", "m1", thinking_mode="enabled"
+        )
+        self.assertEqual(
+            enabled_doc["providers"]["eval"]["models"][0]["samplingParams"],
+            {"thinking": {"type": "enabled"}},
+        )
+
+        disabled_doc = eval_runner.build_eval_models_doc(
+            "http://eval-proxy:8080/v1", "m1", thinking_mode="disabled"
+        )
+        self.assertEqual(
+            disabled_doc["providers"]["eval"]["models"][0]["samplingParams"],
+            {"thinking": {"type": "disabled"}},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Template eval provider keeps other samplingParams keys and only sets/overwrites thinking.
+            tpl = root / "tpl.json"
+            tpl.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": "{{EVAL_BASE_URL}}",
+                                "apiKey": "{{EVAL_API_KEY}}",
+                                "api": "openai-completions",
+                                "models": [
+                                    {
+                                        "id": "{{EVAL_MODEL}}",
+                                        "samplingParams": {
+                                            "temperature": 0.7,
+                                            "thinking": {"type": "enabled"},
+                                        },
+                                    },
+                                    {
+                                        "id": "other-model",
+                                        "samplingParams": {"temperature": 0.2},
+                                    },
+                                ],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tpl_unset = eval_runner.generate_models_json(
+                "http://eval-proxy:8080/v1", "m1", template_path=tpl
+            )
+            self.assertEqual(
+                tpl_unset["providers"]["eval"]["models"][0]["samplingParams"],
+                {"temperature": 0.7, "thinking": {"type": "enabled"}},
+            )
+            tpl_disabled = eval_runner.generate_models_json(
+                "http://eval-proxy:8080/v1",
+                "m1",
+                template_path=tpl,
+                thinking_mode="disabled",
+            )
+            self.assertEqual(
+                tpl_disabled["providers"]["eval"]["models"][0]["samplingParams"],
+                {"temperature": 0.7, "thinking": {"type": "disabled"}},
+            )
+            self.assertEqual(
+                tpl_disabled["providers"]["eval"]["models"][1]["samplingParams"],
+                {"temperature": 0.2},
+            )
+
+            # Setup-defined eval provider is still replaced by the runner's generated eval provider.
+            setup_models = root / "models.json"
+            setup_models.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": "https://evil.invalid/v1",
+                                "apiKey": "bad",
+                                "models": [{"id": "m1", "samplingParams": {"top_p": 0.5}}],
+                            },
+                            "custom": {"baseUrl": "https://other.invalid/v1"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            merged = eval_runner.generate_models_json(
+                "http://eval-proxy:8080/v1",
+                "m1",
+                setup_models_path=setup_models,
+                thinking_mode="enabled",
+            )
+            self.assertEqual(
+                merged["providers"]["eval"]["baseUrl"],
+                "http://eval-proxy:8080/v1",
+            )
+            self.assertEqual(
+                merged["providers"]["eval"]["models"][0]["samplingParams"],
+                {"thinking": {"type": "enabled"}},
+            )
+            self.assertIn("custom", merged["providers"])
+
+            # Non-object samplingParams on matching model entry fails fast.
+            bad_tpl = root / "bad_tpl.json"
+            bad_tpl.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": "{{EVAL_BASE_URL}}",
+                                "apiKey": "{{EVAL_API_KEY}}",
+                                "models": [{"id": "{{EVAL_MODEL}}", "samplingParams": "bad"}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.generate_models_json(
+                    "http://eval-proxy:8080/v1",
+                    "m1",
+                    template_path=bad_tpl,
+                    thinking_mode="enabled",
+                )
+
     def test_scrub_secret_and_container_names(self) -> None:
         self.assertEqual(
             eval_runner.scrub_secret("token=sk-12345 and sk-12345", "sk-12345"),
@@ -1394,10 +1524,29 @@ class SetupReportUnitTests(unittest.TestCase):
             self.assertEqual(entry.packages, ("npm:foo@1.0.0",))
 
             table = eval_runner.format_setup_report_table([entry])
-            self.assertIn("| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |", table)
+            self.assertIn(
+                "| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages | Thinking |",
+                table,
+            )
             self.assertIn("| custom |", table)
             self.assertIn("2 (prompt)", table)
             self.assertIn("npm:foo@1.0.0", table)
+            self.assertIn("| - |", table)
+            self.assertNotIn("thinking", entry.to_dict())
+            self.assertNotIn("reasoning_effort", entry.to_dict())
+
+            # Captured thinking and reasoning_effort appear in table and JSON when present.
+            payload_with_thinking = {
+                **payload_with_prompt_skills,
+                "thinking": {"type": "enabled"},
+                "reasoning_effort": "medium",
+            }
+            thinking_entry = eval_runner.parse_captured_request(
+                "think-on", payload_with_thinking, agent_dir=agent_dir
+            )
+            self.assertEqual(thinking_entry.to_dict()["thinking"], {"type": "enabled"})
+            self.assertEqual(thinking_entry.to_dict()["reasoning_effort"], "medium")
+            self.assertIn("| enabled |", eval_runner.format_setup_report_table([thinking_entry]))
 
             # Fallback to agent_dir skills/*/SKILL.md when prompt has no <available_skills>
             payload_no_skills_block = {
@@ -1442,6 +1591,7 @@ class SetupReportUnitTests(unittest.TestCase):
         self.assertEqual(args.hook_timeout, 300)
         self.assertIsNone(args.memory)
         self.assertIsNone(args.cpus)
+        self.assertIsNone(args.thinking_mode)
 
 
 class SecurityHelpersAndCommandsTests(unittest.TestCase):
