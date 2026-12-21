@@ -277,6 +277,7 @@ Exit code `0` means no unsuppressed findings and no stale allow-list entries, `1
 - **Upstream API covert channel**: The proxy blocks direct internet egress and protects `EVAL_API_KEY`, but it cannot stop a hostile setup from encoding task files into prompts sent to the authorized upstream LLM API.
 - **Inference quota waste within run limits**: A hostile setup can trigger valid chat completions up to `--timeout` and `--max-tokens`.
 - **Setup hook egress**: `hooks/setup.sh` keeps internet access for package installs; only run hooks you have reviewed.
+- **Static scanner is triage, not a gate**: `scripts/scan_setup.py` matches patterns line by line. A deliberately obfuscated extension (string concatenation, encoded payloads) can evade it, so the manual read of every setup file stays required.
 - **Host kernel exploits**: Docker namespaces, dropped capabilities, and `no-new-privileges` shrink the kernel attack surface, but runs still rely on ephemeral CI runners for host isolation.
 - **Docker hosts**: Docker integration and internal-network proxy tests run in GitHub Actions on Linux only; Docker Desktop on Windows and macOS has not been exercised yet.
 - **Optional pricing input**: Cost tracking requires `EVAL_PRICE_INPUT` and `EVAL_PRICE_OUTPUT` in the environment; otherwise `Cost per Solve` reports `n/a`.
