@@ -1,8 +1,9 @@
 # Plan: pi-harness-eval v1.3 (0.4.0)
 
-Three small changes to the runner. They make a timed-out run informative, keep
-the token accounting complete, and name one provider error clearly. None of
-them changes how a setup is executed.
+Three small changes to the runner and one to the proxy. They make a timed-out
+run informative, keep the token accounting complete, name one provider error
+clearly, and leave a trace for a request that is cut. None of them changes how
+a setup is executed.
 
 ## 1. Why
 
@@ -17,6 +18,11 @@ them changes how a setup is executed.
   missing from the row.
 - **One provider error is bare.** A reply ended by the provider with the finish
   reason `content_filter` arrives as an error without a telling detail.
+- **A request in flight leaves no trace.** The proxy access log writes one line
+  when a request completes. A request that is still open when the agent is
+  killed never gets its line. In the official run of 0.3.0 a timed-out task
+  waited 5 minutes and 49 seconds on one request, and the log shows nothing
+  for that time.
 
 ## 2. Scope
 
@@ -26,6 +32,7 @@ them changes how a setup is executed.
 | T2 | Column `tokens_estimated`: estimate the output tokens of a cut reply | Accounting |
 | T3 | Error detail "provider content filter" | Error reporting |
 | T4 | README, changelog and deviations for T1 to T3 | Documentation |
+| T5 | Proxy access log: a line when a request starts and one when it completes | Observability |
 
 Out of scope: a per-task timeout (roadmap R12), tiered reporting (R13), the
 thinking level of the model, and grading a `budget` row.
@@ -103,6 +110,18 @@ thinking level of the model, and grading a `budget` row.
   with its rule; the per-task clause; the content-filter detail.
 - Guidance for task authors on latency waits for the measured result of the
   thinking-level experiment and is added afterwards.
+- The `proxy.log` entry of the Logs section describes the two kinds of lines.
+
+### 4.6 Proxy access log (T5)
+
+- **Two lines per request.** The proxy writes one line when a request starts
+  (time, method and sanitized path) and a second line when it completes (the
+  line of today: status, duration and bytes). A request that is still open
+  when the agent is killed therefore leaves its start line.
+- **Nothing new in the log.** No bodies and no headers, as before; the path is
+  sanitized and capped as today.
+- **Scope guard.** This is a change of a few lines of code. If it grows beyond
+  that, it goes to the backlog and the coordinator is told.
 
 ## 5. Definition of Done for 0.4.0
 
@@ -111,7 +130,8 @@ thinking level of the model, and grading a `budget` row.
    three column values, empty columns for every other status, the summary
    clause), T2 (the estimate for a cut reply, `false` otherwise) and T3 (the
    detail in the stderr log, status `error`).
-3. The docker job grades one timed-out run with the stub pi.
+3. The docker job grades one timed-out run with the stub pi. One test with the
+   stub pi proves that a request in flight at the kill leaves its start line.
 4. A real run on `v1.3` covers all tasks; the new columns follow the rules
    above. If it has no `timeout` row, it becomes the cleaner reference run.
 5. README, `CHANGELOG.md` 0.4.0 and `docs/DEVIATIONS.md` (D31 to D33) describe
