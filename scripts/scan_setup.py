@@ -90,7 +90,7 @@ _OPT_VALUE_FLAG_RE = "|".join(
     re.escape(flag) for flag in sorted(PKG_VALUE_FLAGS, key=len, reverse=True)
 )
 _PRE_VERB_FLAGS_RE = (
-    rf"(?:\s+(?:(?:{_OPT_VALUE_FLAG_RE})\s+\S+|(?!{_OPT_VALUE_FLAG_RE}(?:\s|$))-\S+))*"
+    rf"(?:\s+(?:(?:{_OPT_VALUE_FLAG_RE})\s+\S+|(?!(?:{_OPT_VALUE_FLAG_RE})(?:\s|$))-\S+))*"
 )
 HOOK_PKG_CMD_RE = re.compile(
     rf"(?:^|[\s/'\"])(?:(?:npm|pnpm|yarn|bun)['\"]?{_PRE_VERB_FLAGS_RE}\s+(?:install|i|add|dlx|x)\b"

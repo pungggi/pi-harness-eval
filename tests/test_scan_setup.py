@@ -411,6 +411,8 @@ class ScanRuleTests(unittest.TestCase):
             "/usr/local/bin/pi install npm:evil-pkg\n",
             "npm --prefix /pi-agent install evil-pkg\n",
             "npm --registry https://example.invalid/npm install @example/safe@1.2.3\n",
+            "npm --registry=https://example.invalid/npm install @example/safe@1.2.3\n",
+            "npm --prefix=/pi-agent install evil-pkg\n",
             "pi --agent-dir /pi-agent install npm:evil-pkg\n",
         ):
             with self.subTest(cmd=cmd):
@@ -427,6 +429,7 @@ class ScanRuleTests(unittest.TestCase):
             "npm install owner/repo#0123456789abcdef0123456789abcdef01234567\n",
             "npm ci\n",
             "npm --prefix /pi-agent ci\n",
+            "npm --prefix=/pi-agent ci\n",
             "pi --agent-dir /pi-agent update\n",
             "my-npm install evil-pkg\n",
         ):
