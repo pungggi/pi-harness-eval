@@ -274,30 +274,39 @@ Additions found during implementation are merged into this list.
 - **What**: `--cap-drop=ALL` and `--security-opt=no-new-privileges` are always
   passed to agent, grading, hook, proxy, and preflight containers; `--read-only`
   with `--tmpfs /tmp:rw,nosuid,nodev,size=128m` is applied to grading and proxy
-  containers; `--pids-limit` defaults to `256` (`64` on proxy); `--memory`
+  containers; the forward-mode proxy runs as unprivileged user `--user 1000:1000`
+  (the `node` user in the base image) since it binds port `8080` and writes only
+  to stderr; `--pids-limit` defaults to `256` (`64` on proxy); `--memory`
   (paired with an equal `--memory-swap`) and `--cpus` are optional flags off by
   default; and `--hook-timeout` defaults to `300` seconds (`0` disables it).
 - **Why**: maintainer decision (`docs/PLAN-v1.2.md` section 4.2 and
   `docs/DESIGN-security.md` sections 5, 6, and 10). Dropping capabilities,
-  blocking privilege escalation, bounding PIDs, and capping hook runtime reduce
-  abuse risk without breaking legitimate setups.
-- **Evidence**: unit tests validate every flag and command builder; Docker
-  smoke tests verify `CapEff: 0`, `NoNewPrivs: 1`, non-root execution, `bash`,
-  and `git` under the hardened flags.
+  blocking privilege escalation, running the proxy unprivileged, bounding PIDs,
+  and capping hook runtime reduce abuse risk without breaking legitimate setups.
+- **Evidence**: unit tests validate every flag and command builder (including
+  `--user 1000:1000` on forward-mode proxy); Docker smoke tests verify
+  `MemorySwap == Memory`, `CapEff: 0`, `NoNewPrivs: 1`, non-root execution,
+  `bash`, and `git` under the hardened flags.
 
 ## D27: Appended CSV diff columns
 
 - **What**: four columns (`lines_added`, `lines_deleted`, `files_changed`,
   `tests_touched`) are appended after `compactions`, bringing `results.csv` to
   20 columns. The reader accepts legacy 8-, 11-, 13-, 15-, and 16-column files.
+  Files larger than 4 MiB are compared by size and chunked equality and count
+  as changed (`files_changed`, and `tests_touched` when under `tests/`) without
+  line counting. Line-ending-only changes count as a changed file with zero line
+  changes because `splitlines()` normalizes line endings.
 - **Why**: maintainer decision (`docs/PLAN-v1.2.md` section 4.4). Measuring
   the diff with the Python standard library before grading provides a cheap
-  size and `tests/`-touch signal without requiring `git` on the host. Metrics
-  are left empty for `timeout`, `budget`, `invalid`, and `error` rows because
-  unfinished or broken runs have no meaningful diff.
-- **Evidence**: unit tests cover modified, added, deleted, binary, ignored, and
-  symlinked files plus CSV round-tripping; integration tests assert filled
-  values on finished runs and empty values on `timeout`, `budget`, and `error`.
+  size and `tests/`-touch signal without requiring `git` on the host. The 4 MiB
+  cap avoids reading huge generated files into memory or triggering quadratic
+  `difflib` runtime. Metrics are left empty for `timeout`, `budget`, `invalid`,
+  and `error` rows because unfinished or broken runs have no meaningful diff.
+- **Evidence**: unit tests cover modified, added, deleted, binary, ignored,
+  symlinked, and over-cap files plus CSV round-tripping; integration tests
+  assert filled values on finished runs and empty values on `timeout`, `budget`,
+  and `error`.
 ## D28: Static submission scanner (`scripts/scan_setup.py`)
 
 - **What**: adds a standard-library static scanner checking 16 rules across
@@ -305,16 +314,22 @@ Additions found during implementation are merged into this list.
   and directory layout, with `--allow-list` (aliased as `--allowlist`) and
   `--json`. When no flag is passed, a sibling `.scan-allowlist.json` (such as
   `setups/.scan-allowlist.json`) is loaded automatically if present; an explicit
-  flag overrides it. Wildcards, unknown rule or setup names, missing pins, and
+  flag overrides it. Other setup names listed in an allow-list are validated
+  against the allow-list file's parent directory while the scanned setup's own
+  key stays valid. Wildcards, unknown rule or setup names, missing pins, and
   malformed JSON exit `2`; unsuppressed findings and stale waivers exit `1`.
 - **Why**: maintainer decision to expand the minimum rule set from the plan so
   real bypasses (dynamic `import()`, `globalThis.fetch(`,
   `globalThis["fetch"]`, `Function(`, `process.getBuiltinModule`, Python
-  networking and subprocess imports, `models.json` `"!command"` hooks,
-  `mcp.json` servers, symlinks, Windows NTFS junctions including on Python
-  3.11, unpinned URL/git/tarball specs across package managers, and dynamic
-  `settings.json` writes) are flagged while avoiding named false positives
-  (`obj.fetch(`, `regex.exec(`, bare `nc` in JS/TS).
+  networking and subprocess imports, recursive `models.json` `"!command"` hooks
+  in `apiKey` or `headers` at any depth including provider-nested
+  `modelOverrides`, `mcp.json` servers with whitespace-tolerant key matching,
+  symlinks, Windows NTFS junctions including on Python 3.11, unpinned
+  URL/git/tarball specs across package managers even with absolute paths or
+  pre-verb global flags while stopping collection at shell redirects such as
+  `2>/dev/null`, and dynamic `settings.json` writes) are flagged while avoiding
+  named false positives (`obj.fetch(`, `regex.exec(`, bare `nc` in JS/TS, and
+  attached fd redirects after pinned installs).
 - **Evidence**: `docs/DESIGN-security.md` section 7;
   `tests/test_scan_setup.py` covers positive and negative cases for every rule,
   allow-list pinning, wildcard rejection, stale detection, JSON output, and
