@@ -34,6 +34,7 @@ DEFAULT_REPORT_TIMEOUT = 60
 DEFAULT_MAX_TOKENS = 0
 DEFAULT_PIDS_LIMIT = 256
 PROXY_PIDS_LIMIT = 64
+PROXY_USER = "1000:1000"
 DEFAULT_HOOK_TIMEOUT = 300
 DUMMY_API_KEY = "eval-proxy-dummy"
 PROXY_ALIAS = "eval-proxy"
@@ -86,6 +87,8 @@ CSV_COLUMNS_13 = CSV_COLUMNS[:13]
 CSV_COLUMNS_11 = CSV_COLUMNS[:11]
 LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
 DIFF_IGNORED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".git"})
+DIFF_MAX_FILE_BYTES = 4 * 1024 * 1024
+DIFF_COMPARE_CHUNK_BYTES = 64 * 1024
 
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
 VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
@@ -861,6 +864,18 @@ def _decode_text_lines(raw: bytes) -> Optional[list[str]]:
         return None
 
 
+def _files_equal_chunked(path_a: Path, path_b: Path) -> bool:
+    """Compare two regular files in fixed-size chunks without loading them wholly."""
+    with path_a.open("rb") as fh_a, path_b.open("rb") as fh_b:
+        while True:
+            chunk_a = fh_a.read(DIFF_COMPARE_CHUNK_BYTES)
+            chunk_b = fh_b.read(DIFF_COMPARE_CHUNK_BYTES)
+            if chunk_a != chunk_b:
+                return False
+            if not chunk_a:
+                return True
+
+
 def compute_diff_metrics(pristine_dir: Path, workspace_dir: Path) -> DiffMetrics:
     """Compute stdlib-only diff metrics without invoking git or following symlinks."""
     old_entries = _collect_workspace_entries(pristine_dir)
@@ -883,36 +898,43 @@ def compute_diff_metrics(pristine_dir: Path, workspace_dir: Path) -> DiffMetrics
                     continue
                 files_changed += 1
             elif old_kind == "file" and new_kind == "file":
-                old_bytes = old_val.read_bytes()
-                new_bytes = new_val.read_bytes()
-                if old_bytes == new_bytes:
-                    continue
-                files_changed += 1
-                old_lines = _decode_text_lines(old_bytes)
-                new_lines = _decode_text_lines(new_bytes)
-                if old_lines is not None and new_lines is not None:
-                    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
-                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-                        if tag == "insert":
-                            lines_added += j2 - j1
-                        elif tag == "delete":
-                            lines_deleted += i2 - i1
-                        elif tag == "replace":
-                            lines_added += j2 - j1
-                            lines_deleted += i2 - i1
+                old_size = old_val.stat().st_size
+                new_size = new_val.stat().st_size
+                if old_size > DIFF_MAX_FILE_BYTES or new_size > DIFF_MAX_FILE_BYTES:
+                    if old_size == new_size and _files_equal_chunked(old_val, new_val):
+                        continue
+                    files_changed += 1
+                else:
+                    old_bytes = old_val.read_bytes()
+                    new_bytes = new_val.read_bytes()
+                    if old_bytes == new_bytes:
+                        continue
+                    files_changed += 1
+                    old_lines = _decode_text_lines(old_bytes)
+                    new_lines = _decode_text_lines(new_bytes)
+                    if old_lines is not None and new_lines is not None:
+                        matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+                        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                            if tag == "insert":
+                                lines_added += j2 - j1
+                            elif tag == "delete":
+                                lines_deleted += i2 - i1
+                            elif tag == "replace":
+                                lines_added += j2 - j1
+                                lines_deleted += i2 - i1
             else:
                 files_changed += 1
         elif new_item is not None:
             files_changed += 1
             new_kind, new_val = new_item
-            if new_kind == "file":
+            if new_kind == "file" and new_val.stat().st_size <= DIFF_MAX_FILE_BYTES:
                 new_lines = _decode_text_lines(new_val.read_bytes())
                 if new_lines is not None:
                     lines_added += len(new_lines)
         elif old_item is not None:
             files_changed += 1
             old_kind, old_val = old_item
-            if old_kind == "file":
+            if old_kind == "file" and old_val.stat().st_size <= DIFF_MAX_FILE_BYTES:
                 old_lines = _decode_text_lines(old_val.read_bytes())
                 if old_lines is not None:
                     lines_deleted += len(old_lines)
@@ -1637,6 +1659,8 @@ def build_proxy_command(
     ]
     if mode == "capture":
         cmd.extend(_host_user_args())
+    else:
+        cmd.extend(["--user", PROXY_USER])
     cmd.extend(_hardening_flags(pids_limit=PROXY_PIDS_LIMIT, read_only=True))
     if mode == "capture":
         if capture_dir is None:

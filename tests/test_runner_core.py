@@ -1278,6 +1278,7 @@ class SecurityHelpersAndCommandsTests(unittest.TestCase):
         self.assertIn("--read-only", proxy_cmd)
         self.assertIn("--tmpfs", proxy_cmd)
         self.assertEqual(proxy_cmd[proxy_cmd.index("--pids-limit") + 1], "64")
+        self.assertEqual(proxy_cmd[proxy_cmd.index("--user") + 1], "1000:1000")
         self.assertEqual(proxy_cmd[proxy_cmd.index("--network-alias") + 1], "eval-proxy")
         self.assertIn("EVAL_API_KEY", proxy_cmd)
         self.assertIn("EVAL_UPSTREAM_URL=https://api.example.com/v1", proxy_cmd)
@@ -1420,6 +1421,32 @@ class DiffMetricsTests(unittest.TestCase):
                 self.skipTest(f"symlinks not supported on this host: {exc}")
             diff_link = eval_runner.compute_diff_metrics(pristine, workspace)
             self.assertEqual(diff_link, eval_runner.DiffMetrics(0, 0, 1, False))
+
+    def test_compute_diff_metrics_skips_line_count_above_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pristine = root / "repo"
+            workspace = root / "workspace"
+            (pristine / "tests").mkdir(parents=True)
+            (workspace / "tests").mkdir(parents=True)
+
+            big_same = b"a\n" * 60
+            big_changed = b"b\n" * 60
+            (pristine / "same.txt").write_bytes(big_same)
+            (workspace / "same.txt").write_bytes(big_same)
+            (pristine / "tests" / "big.txt").write_bytes(big_same)
+            (workspace / "tests" / "big.txt").write_bytes(big_changed)
+            (workspace / "added.txt").write_bytes(big_same)
+            (pristine / "removed.txt").write_bytes(big_same)
+
+            with (
+                mock.patch.object(eval_runner, "DIFF_MAX_FILE_BYTES", 64),
+                mock.patch("eval_runner.difflib.SequenceMatcher") as mock_matcher,
+            ):
+                diff = eval_runner.compute_diff_metrics(pristine, workspace)
+
+            mock_matcher.assert_not_called()
+            self.assertEqual(diff, eval_runner.DiffMetrics(0, 0, 3, True))
 
 
 if __name__ == "__main__":
