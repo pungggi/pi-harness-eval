@@ -28,6 +28,26 @@ on:
         required: false
         default: "0"
         type: string
+      pids_limit:
+        description: Container PID limit (0 disables limit)
+        required: false
+        default: "256"
+        type: string
+      memory:
+        description: Optional Docker memory limit for agent and grading containers (sets equal --memory-swap)
+        required: false
+        default: ""
+        type: string
+      cpus:
+        description: Optional Docker CPU quota for agent and grading containers
+        required: false
+        default: ""
+        type: string
+      hook_timeout:
+        description: Setup hook timeout in seconds (0 disables timeout)
+        required: false
+        default: "300"
+        type: string
       price_input:
         description: Optional input token price in USD per 1M tokens
         required: false
@@ -85,10 +105,26 @@ jobs:
           INPUT_PASSES: ${{ inputs.passes }}
           INPUT_TIMEOUT: ${{ inputs.timeout }}
           INPUT_MAX_TOKENS: ${{ inputs.max_tokens }}
+          INPUT_PIDS_LIMIT: ${{ inputs.pids_limit }}
+          INPUT_MEMORY: ${{ inputs.memory }}
+          INPUT_CPUS: ${{ inputs.cpus }}
+          INPUT_HOOK_TIMEOUT: ${{ inputs.hook_timeout }}
         run: |
           extra_args=()
           if [ -n "$INPUT_MAX_TOKENS" ] && [ "$INPUT_MAX_TOKENS" != "0" ]; then
             extra_args+=(--max-tokens "$INPUT_MAX_TOKENS")
+          fi
+          if [ -n "$INPUT_PIDS_LIMIT" ]; then
+            extra_args+=(--pids-limit "$INPUT_PIDS_LIMIT")
+          fi
+          if [ -n "$INPUT_MEMORY" ]; then
+            extra_args+=(--memory "$INPUT_MEMORY")
+          fi
+          if [ -n "$INPUT_CPUS" ]; then
+            extra_args+=(--cpus "$INPUT_CPUS")
+          fi
+          if [ -n "$INPUT_HOOK_TIMEOUT" ]; then
+            extra_args+=(--hook-timeout "$INPUT_HOOK_TIMEOUT")
           fi
           python3 eval_runner.py \
             --setups "$INPUT_SETUPS" \

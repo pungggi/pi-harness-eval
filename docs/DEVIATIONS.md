@@ -238,3 +238,63 @@ Additions found during implementation are merged into this list.
   `docs/TASK-VALIDATION.md` records `fail-before`, `determinism`, `planted`,
   reference pass (8/10, exit `0`), and both near misses (6/10 and protocol
   violation, exit `1`) in both `pytest` and `local` modes.
+
+## D24: Agent container receives a dummy API key
+
+- **What**: the agent and preflight containers receive
+  `EVAL_API_KEY=eval-proxy-dummy` through the subprocess `env` argument, and
+  `models.json` points the `eval` provider at `http://eval-proxy:8080<base>`.
+  The real `EVAL_API_KEY` reaches only the proxy container by name
+  (`-e EVAL_API_KEY`).
+- **Why**: maintainer decision (`docs/PLAN-v1.2.md` section 4.1). Untrusted
+  extensions and skills run inside the agent container and must never read the
+  real provider credential.
+- **Evidence**: `docs/DESIGN-security.md` sections 2 and 5; unit, fake-docker,
+  and Docker integration tests assert that the agent sees only the dummy value
+  and the upstream receives the real `Authorization: Bearer` header.
+
+## D25: Internal network and reverse proxy
+
+- **What**: each invocation creates a Docker `--internal` network
+  (`pi-eval-net-<id>`) and starts `docker/eval-proxy.mjs` bound strictly to its
+  internal-network IPv4 address before connecting `bridge` for upstream egress.
+  The same internal-network proxy runs in `capture` mode for `--report-setups`,
+  replacing `RequestCaptureServer` and eliminating `--network host` on Linux.
+- **Why**: maintainer decision (`docs/PLAN-v1.2.md` section 4.1 and
+  `docs/DESIGN-security.md` sections 3 and 4). Restricting egress to one proxy
+  prevents direct exfiltration over HTTP, UDP DNS, or LAN/metadata routes and
+  removes host loopback exposure during static setup reporting.
+- **Evidence**: `docs/DESIGN-security.md` streaming measurements and Appendix;
+  Docker integration tests verify egress blocking, DNS resolution after bridge
+  connect, route/header/tunnel refusals, key injection, chunked requests, SSE
+  streaming, and capture mode bounds.
+
+## D26: Container hardening flags and `--hook-timeout`
+
+- **What**: `--cap-drop=ALL` and `--security-opt=no-new-privileges` are always
+  passed to agent, grading, hook, proxy, and preflight containers; `--read-only`
+  with `--tmpfs /tmp:rw,nosuid,nodev,size=128m` is applied to grading and proxy
+  containers; `--pids-limit` defaults to `256` (`64` on proxy); `--memory`
+  (paired with an equal `--memory-swap`) and `--cpus` are optional flags off by
+  default; and `--hook-timeout` defaults to `300` seconds (`0` disables it).
+- **Why**: maintainer decision (`docs/PLAN-v1.2.md` section 4.2 and
+  `docs/DESIGN-security.md` sections 5, 6, and 10). Dropping capabilities,
+  blocking privilege escalation, bounding PIDs, and capping hook runtime reduce
+  abuse risk without breaking legitimate setups.
+- **Evidence**: unit tests validate every flag and command builder; Docker
+  smoke tests verify `CapEff: 0`, `NoNewPrivs: 1`, non-root execution, `bash`,
+  and `git` under the hardened flags.
+
+## D27: Appended CSV diff columns
+
+- **What**: four columns (`lines_added`, `lines_deleted`, `files_changed`,
+  `tests_touched`) are appended after `compactions`, bringing `results.csv` to
+  20 columns. The reader accepts legacy 8-, 11-, 13-, 15-, and 16-column files.
+- **Why**: maintainer decision (`docs/PLAN-v1.2.md` section 4.4). Measuring
+  the diff with the Python standard library before grading provides a cheap
+  size and `tests/`-touch signal without requiring `git` on the host. Metrics
+  are left empty for `timeout`, `budget`, `invalid`, and `error` rows because
+  unfinished or broken runs have no meaningful diff.
+- **Evidence**: unit tests cover modified, added, deleted, binary, ignored, and
+  symlinked files plus CSV round-tripping; integration tests assert filled
+  values on finished runs and empty values on `timeout`, `budget`, and `error`.

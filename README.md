@@ -19,7 +19,7 @@ Each evaluation executes strictly one container at a time (`concurrency = 1`) an
 
 ## Quickstart
 
-1. **Build the runner image.** It holds `@earendil-works/pi-coding-agent` 1.10.0 (build args `PI_PACKAGE` and `PI_VERSION`), Python 3.11 and pytest 7.2 on `node:22-bookworm-slim`. pi is installed as in pi's own container recipe (`npm install -g --ignore-scripts`), which is safe because 1.10.0 declares no install scripts.
+1. **Build the runner image.** It holds `@earendil-works/pi-coding-agent` 1.10.0 (build args `PI_PACKAGE` and `PI_VERSION`), Python 3.11, pytest 7.2, and the built-in Node reverse proxy (`/usr/local/bin/eval-proxy.mjs`) on `node:22-bookworm-slim`. Rebuild the image after updating so both the proxy script and the symlink-checked launcher are present. pi is installed as in pi's own container recipe (`npm install -g --ignore-scripts`), which is safe because 1.10.0 declares no install scripts.
 
 ```bash
 docker build -t pi-eval-runner .
@@ -58,6 +58,10 @@ python3 eval_runner.py --summary-only
 - **`--passes`** (default `3`): Number of passes per task for each setup.
 - **`--timeout`** (default `600`): Maximum wall-clock seconds for each agent container before killing it by name. The specification fixes 300 seconds; the default was raised to 600 seconds (see `docs/DEVIATIONS.md`).
 - **`--max-tokens`** (default `0`): Per-run context token budget cap (`0` disables the cap). Negative or non-integer values exit with code `2`.
+- **`--pids-limit`** (default `256`): Process and thread limit passed to agent, grading, hook, and preflight containers (`0` disables the limit; the proxy container uses `64`). Negative or non-integer values exit with code `2`.
+- **`--memory`**: Optional Docker memory limit (for example `2g` or `512m`) passed to agent and grading containers alongside an equal `--memory-swap` to disable swap. Off by default so heavy setups are not killed unexpectedly; an empty string exits with code `2`.
+- **`--cpus`**: Optional Docker CPU quota (positive finite float) passed to agent and grading containers. Off by default so wall-clock comparisons stay unconstrained; invalid values exit with code `2`.
+- **`--hook-timeout`** (default `300`): Maximum wall-clock seconds for `hooks/setup.sh` (`0` disables the timeout). A timed-out hook is killed by name and records `status=error`.
 - **`--setups-dir`** (default `setups`): Directory containing setup subdirectories.
 - **`--tasks-dir`** (default `tasks`): Directory containing task subdirectories.
 - **`--results`** (default `results.csv`): Output CSV file path used for recording and auto-resume.
@@ -75,7 +79,7 @@ python3 eval_runner.py --summary-only
 
 ## CSV columns
 
-The runner writes a 16-column CSV header once and appends one row per finished run (the reader also accepts legacy 8-, 11-, 13-, and 15-column files):
+The runner writes a 20-column CSV header once and appends one row per finished run (the reader also accepts legacy 8-, 11-, 13-, 15-, and 16-column files):
 
 - **`setup`**: Setup directory name.
 - **`task`**: Task directory name.
@@ -93,6 +97,10 @@ The runner writes a 16-column CSV header once and appends one row per finished r
 - **`model`**: Exact `EVAL_MODEL` value used for the run.
 - **`pi_version`**: Output of `pi --version` inside the image, captured once during preflight (empty if preflight was skipped or failed).
 - **`compactions`**: Count of completed compactions (`compaction_end` events with `aborted: false` and a `result` object) observed in the run's JSONL stream (`0` when no compaction completed). Started-then-cancelled compactions do not count.
+- **`lines_added`**: Lines added between the pristine `tasks/<task>/repo/` directory and the final workspace, computed with Python's standard library (`difflib`) before grading. Empty for `timeout`, `budget`, `invalid`, and `error` rows.
+- **`lines_deleted`**: Lines deleted between the pristine `repo/` directory and the final workspace. Empty for `timeout`, `budget`, `invalid`, and `error` rows.
+- **`files_changed`**: Count of added, deleted, modified, or symlink-changed entries between `repo/` and the final workspace (ignoring `__pycache__`, `.pytest_cache`, `.git`, and `*.pyc`). Empty for `timeout`, `budget`, `invalid`, and `error` rows.
+- **`tests_touched`**: `true` when any changed path lies under `tests/`, `false` otherwise, or empty for `timeout`, `budget`, `invalid`, and `error` rows. Treat all four diff columns as a rough proxy for a small, clean diff, not a quality verdict.
 
 Use one `--results` file per `EVAL_MODEL`: the v1 resume key is `(setup, task, pass_num)` and does not include the model, so switching models requires a new results file.
 
@@ -173,9 +181,7 @@ Measure a setup's fixed prompt, tool, skill, and package overhead before spendin
 python3 eval_runner.py --report-setups --report-json report.json
 ```
 
-The runner starts a localhost-only capture server, runs each setup inside the image with a random dummy key, records only the first `/v1/chat/completions` system prompt and tool schemas (headers are discarded), and kills the probe container right away. See [`docs/SETUP-REPORT.md`](docs/SETUP-REPORT.md) for details, limits, and the HarnessTax evaluation.
-
-On Linux, the probe container runs with `--network host` so it can reach the loopback-only capture server. It never receives the real key or any other secret, and setups you do not trust should not be reported on a host with sensitive loopback services.
+The runner creates a per-setup Docker `--internal` network and starts `/usr/local/bin/eval-proxy.mjs` in capture mode with no `bridge` attachment, so the probe container has zero internet egress and no `--network host` flag is used on any platform. The capture proxy rejects malformed JSON with HTTP `400`, caps bodies at 8 MB (HTTP `413`), writes only sanitized system messages and tool schemas to `/capture/request.json`, and is torn down right after capture. See [`docs/SETUP-REPORT.md`](docs/SETUP-REPORT.md) for details, limits, and the HarnessTax evaluation.
 
 | Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |
 | --- | --- | --- | --- | --- | --- | --- |

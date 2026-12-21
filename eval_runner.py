@@ -6,7 +6,8 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import dataclass
-import http.server
+import difflib
+import ipaddress
 import json
 import math
 import os
@@ -14,12 +15,14 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any, Iterable, Mapping, Optional, Sequence
+from urllib.parse import urlsplit
 import uuid
 
 DEFAULT_BASE_URL = "https://api.cheapestinference.com/v1"
@@ -29,6 +32,18 @@ DEFAULT_TIMEOUT = 600
 DEFAULT_GRADE_TIMEOUT = 120
 DEFAULT_REPORT_TIMEOUT = 60
 DEFAULT_MAX_TOKENS = 0
+DEFAULT_PIDS_LIMIT = 256
+PROXY_PIDS_LIMIT = 64
+DEFAULT_HOOK_TIMEOUT = 300
+DUMMY_API_KEY = "eval-proxy-dummy"
+PROXY_ALIAS = "eval-proxy"
+PROXY_PORT = 8080
+PROXY_READY_TIMEOUT_SEC = 10.0
+PROXY_READY_POLL_INTERVAL_SEC = 0.1
+PROXY_DNS_TIMEOUT_SEC = 15
+NETWORK_RM_RETRIES = 5
+NETWORK_RM_BACKOFF_SEC = 0.2
+TMPFS_TMP_SPEC = "/tmp:rw,nosuid,nodev,size=128m"
 STREAM_POLL_INTERVAL_SEC = 0.05
 DEFAULT_SETUPS_DIR = Path("setups")
 DEFAULT_TASKS_DIR = Path("tasks")
@@ -60,11 +75,17 @@ CSV_COLUMNS = [
     "model",
     "pi_version",
     "compactions",
+    "lines_added",
+    "lines_deleted",
+    "files_changed",
+    "tests_touched",
 ]
+CSV_COLUMNS_16 = CSV_COLUMNS[:16]
 CSV_COLUMNS_15 = CSV_COLUMNS[:15]
 CSV_COLUMNS_13 = CSV_COLUMNS[:13]
 CSV_COLUMNS_11 = CSV_COLUMNS[:11]
 LEGACY_CSV_COLUMNS = CSV_COLUMNS[:8]
+DIFF_IGNORED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".git"})
 
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
 VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
@@ -114,6 +135,20 @@ class ResultRow:
     model: str = ""
     pi_version: str = ""
     compactions: int = 0
+    lines_added: Optional[int] = None
+    lines_deleted: Optional[int] = None
+    files_changed: Optional[int] = None
+    tests_touched: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class DiffMetrics:
+    """Line and file diff statistics between pristine repo and final workspace."""
+
+    lines_added: int
+    lines_deleted: int
+    files_changed: int
+    tests_touched: bool
 
 
 @dataclass(frozen=True)
@@ -241,6 +276,147 @@ def scrub_secret(text: str, secret: Optional[str]) -> str:
     if secret:
         return text.replace(secret, "[REDACTED]")
     return text
+
+
+@dataclass(frozen=True)
+class UpstreamUrl:
+    """Validated upstream endpoint URL and derived in-network proxy URL."""
+
+    raw: str
+    scheme: str
+    hostname: str
+    port: Optional[int]
+    base_path: str
+    proxy_base_url: str
+
+
+def is_ip_address(host: str) -> bool:
+    """Return True when host is a literal IPv4 or IPv6 address."""
+    candidate = host.strip()
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        ipaddress.ip_address(candidate)
+        return True
+    except ValueError:
+        return False
+
+
+def parse_upstream_url(raw: str) -> UpstreamUrl:
+    """Validate EVAL_BASE_URL and derive the normalized proxy base URL."""
+    text = raw.strip()
+    if not text:
+        raise ConfigError("EVAL_BASE_URL must not be empty")
+    if (
+        "?" in text
+        or "#" in text
+        or "\\" in text
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    ):
+        raise ConfigError(
+            "EVAL_BASE_URL must not contain query strings, fragments, backslashes, or control characters"
+        )
+    parsed = urlsplit(text)
+    if parsed.scheme not in ("http", "https"):
+        raise ConfigError(f"EVAL_BASE_URL must use http or https, got {parsed.scheme!r}")
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ConfigError(
+            "EVAL_BASE_URL must include a hostname and must not contain userinfo, query, or fragment"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"EVAL_BASE_URL has an invalid port: {exc}") from exc
+
+    base_path = parsed.path.rstrip("/")
+    if base_path == "/":
+        base_path = ""
+    if ".." in base_path or "\\" in base_path or "%2e" in base_path.lower():
+        raise ConfigError("EVAL_BASE_URL path must not contain traversal sequences")
+
+    return UpstreamUrl(
+        raw=text,
+        scheme=parsed.scheme,
+        hostname=parsed.hostname,
+        port=port,
+        base_path=base_path,
+        proxy_base_url=f"http://{PROXY_ALIAS}:{PROXY_PORT}{base_path}",
+    )
+
+
+def validate_pids_limit(value: int) -> int:
+    """Validate --pids-limit (0 disables the limit)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError("--pids-limit must be 0 or greater")
+    return value
+
+
+def validate_memory_limit(value: Optional[str]) -> Optional[str]:
+    """Validate optional --memory limit string."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        raise ConfigError("--memory must be a non-empty Docker memory value without spaces")
+    return stripped
+
+
+def validate_cpus_limit(value: Optional[str]) -> Optional[str]:
+    """Validate optional --cpus limit as a positive finite float string."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        raise ConfigError("--cpus must be a positive finite number")
+    try:
+        parsed = float(stripped)
+    except ValueError as exc:
+        raise ConfigError(f"--cpus must be a positive finite number, got {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ConfigError(f"--cpus must be a positive finite number, got {value!r}")
+    return stripped
+
+
+def validate_hook_timeout(value: int) -> int:
+    """Validate --hook-timeout (0 disables the timeout)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ConfigError("--hook-timeout must be 0 or greater")
+    return value
+
+
+def parse_optional_idle_timeout_sec(raw: Optional[str]) -> Optional[str]:
+    """Validate optional EVAL_PROXY_IDLE_TIMEOUT_SEC env var."""
+    if raw is None or raw.strip() == "":
+        return None
+    stripped = raw.strip()
+    try:
+        parsed = float(stripped)
+    except ValueError as exc:
+        raise ConfigError(
+            f"EVAL_PROXY_IDLE_TIMEOUT_SEC must be a positive finite number, got {raw!r}"
+        ) from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ConfigError(
+            f"EVAL_PROXY_IDLE_TIMEOUT_SEC must be a positive finite number, got {raw!r}"
+        )
+    return stripped
+
+
+def make_agent_env(
+    base_env: Optional[Mapping[str, str]] = None,
+    dummy_key: str = DUMMY_API_KEY,
+) -> dict[str, str]:
+    """Return a copy of the environment with EVAL_API_KEY replaced by a dummy value."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["EVAL_API_KEY"] = dummy_key
+    return env
 
 
 def _int_field(mapping: dict[str, Any], key: str) -> int:
@@ -648,8 +824,112 @@ def build_plan(setups: list[str], tasks: list[str], passes: int) -> list[RunSpec
     return plan
 
 
+def _collect_workspace_entries(root: Path) -> dict[str, tuple[str, Any]]:
+    """Collect relative POSIX paths to ('symlink', target) or ('file', Path)."""
+    entries: dict[str, tuple[str, Any]] = {}
+    if not root.is_dir():
+        return entries
+
+    def _walk(current: Path, rel_prefix: str) -> None:
+        with os.scandir(current) as it:
+            for item in sorted(it, key=lambda e: e.name):
+                name = item.name
+                rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                if item.is_symlink():
+                    entries[rel_path] = ("symlink", os.readlink(item.path))
+                elif item.is_dir(follow_symlinks=False):
+                    if name in DIFF_IGNORED_DIRS:
+                        continue
+                    _walk(Path(item.path), rel_path)
+                else:
+                    if name.endswith(".pyc"):
+                        continue
+                    st = item.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        entries[rel_path] = ("file", Path(item.path))
+
+    _walk(root, "")
+    return entries
+
+
+def _decode_text_lines(raw: bytes) -> Optional[list[str]]:
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return None
+
+
+def compute_diff_metrics(pristine_dir: Path, workspace_dir: Path) -> DiffMetrics:
+    """Compute stdlib-only diff metrics without invoking git or following symlinks."""
+    old_entries = _collect_workspace_entries(pristine_dir)
+    new_entries = _collect_workspace_entries(workspace_dir)
+
+    lines_added = 0
+    lines_deleted = 0
+    files_changed = 0
+    tests_touched = False
+
+    for rel_path in sorted(set(old_entries) | set(new_entries)):
+        old_item = old_entries.get(rel_path)
+        new_item = new_entries.get(rel_path)
+
+        if old_item is not None and new_item is not None:
+            old_kind, old_val = old_item
+            new_kind, new_val = new_item
+            if old_kind == "symlink" and new_kind == "symlink":
+                if old_val == new_val:
+                    continue
+                files_changed += 1
+            elif old_kind == "file" and new_kind == "file":
+                old_bytes = old_val.read_bytes()
+                new_bytes = new_val.read_bytes()
+                if old_bytes == new_bytes:
+                    continue
+                files_changed += 1
+                old_lines = _decode_text_lines(old_bytes)
+                new_lines = _decode_text_lines(new_bytes)
+                if old_lines is not None and new_lines is not None:
+                    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                        if tag == "insert":
+                            lines_added += j2 - j1
+                        elif tag == "delete":
+                            lines_deleted += i2 - i1
+                        elif tag == "replace":
+                            lines_added += j2 - j1
+                            lines_deleted += i2 - i1
+            else:
+                files_changed += 1
+        elif new_item is not None:
+            files_changed += 1
+            new_kind, new_val = new_item
+            if new_kind == "file":
+                new_lines = _decode_text_lines(new_val.read_bytes())
+                if new_lines is not None:
+                    lines_added += len(new_lines)
+        elif old_item is not None:
+            files_changed += 1
+            old_kind, old_val = old_item
+            if old_kind == "file":
+                old_lines = _decode_text_lines(old_val.read_bytes())
+                if old_lines is not None:
+                    lines_deleted += len(old_lines)
+
+        if rel_path.startswith("tests/"):
+            tests_touched = True
+
+    return DiffMetrics(
+        lines_added=lines_added,
+        lines_deleted=lines_deleted,
+        files_changed=files_changed,
+        tests_touched=tests_touched,
+    )
+
+
 def _parse_csv_row(fields: list[str]) -> ResultRow:
-    if len(fields) not in (8, 11, 13, 15, 16):
+    if len(fields) not in (8, 11, 13, 15, 16, 20):
         raise ValueError(f"Unexpected column count {len(fields)}")
 
     setup = fields[0]
@@ -705,7 +985,30 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
 
     model = fields[13] if len(fields) >= 15 else ""
     pi_version = fields[14] if len(fields) >= 15 else ""
-    compactions = int(fields[15]) if len(fields) == 16 else 0
+    compactions = int(fields[15]) if len(fields) >= 16 else 0
+
+    lines_added: Optional[int] = None
+    lines_deleted: Optional[int] = None
+    files_changed: Optional[int] = None
+    tests_touched: Optional[bool] = None
+    if len(fields) == 20:
+        diff_raw = [fields[16].strip(), fields[17].strip(), fields[18].strip(), fields[19].strip()]
+        if all(part == "" for part in diff_raw):
+            pass
+        elif any(part == "" for part in diff_raw):
+            raise ValueError(
+                "lines_added, lines_deleted, files_changed, and tests_touched must all be empty or all set"
+            )
+        else:
+            lines_added = int(diff_raw[0])
+            lines_deleted = int(diff_raw[1])
+            files_changed = int(diff_raw[2])
+            if lines_added < 0 or lines_deleted < 0 or files_changed < 0:
+                raise ValueError("diff counts must be non-negative integers")
+            tt_raw = diff_raw[3].lower()
+            if tt_raw not in ("true", "false"):
+                raise ValueError(f"Invalid tests_touched value: {diff_raw[3]}")
+            tests_touched = tt_raw == "true"
 
     return ResultRow(
         setup=setup,
@@ -724,6 +1027,10 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         model=model,
         pi_version=pi_version,
         compactions=compactions,
+        lines_added=lines_added,
+        lines_deleted=lines_deleted,
+        files_changed=files_changed,
+        tests_touched=tests_touched,
     )
 
 
@@ -752,6 +1059,7 @@ def _read_results_with_status(
     first_row = parsed_csv[0]
     if first_row in (
         CSV_COLUMNS,
+        CSV_COLUMNS_16,
         CSV_COLUMNS_15,
         CSV_COLUMNS_13,
         CSV_COLUMNS_11,
@@ -809,6 +1117,10 @@ def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
         scrub_secret(row.model, secret),
         scrub_secret(row.pi_version, secret),
         str(row.compactions),
+        "" if row.lines_added is None else str(row.lines_added),
+        "" if row.lines_deleted is None else str(row.lines_deleted),
+        "" if row.files_changed is None else str(row.files_changed),
+        "" if row.tests_touched is None else ("true" if row.tests_touched else "false"),
     ]
 
 
@@ -1237,10 +1549,41 @@ def make_container_name(
     return f"pi-eval-{role}-{safe_setup}-{safe_task}-p{pass_num}-{uid}"
 
 
+def make_network_name(unique_id: Optional[str] = None) -> str:
+    """Create a unique pi-eval-net-* Docker internal network name."""
+    uid = unique_id or uuid.uuid4().hex[:8]
+    return f"pi-eval-net-{uid}"
+
+
+def make_proxy_name(unique_id: Optional[str] = None) -> str:
+    """Create a unique pi-eval-proxy-* Docker proxy container name."""
+    uid = unique_id or uuid.uuid4().hex[:8]
+    return f"pi-eval-proxy-{uid}"
+
+
 def _host_user_args() -> list[str]:
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         return ["--user", f"{os.getuid()}:{os.getgid()}"]
     return []
+
+
+def _hardening_flags(
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    *,
+    memory: Optional[str] = None,
+    cpus: Optional[str] = None,
+    read_only: bool = False,
+) -> list[str]:
+    flags = ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
+    if pids_limit > 0:
+        flags.extend(["--pids-limit", str(pids_limit)])
+    if memory is not None:
+        flags.extend(["--memory", memory, "--memory-swap", memory])
+    if cpus is not None:
+        flags.extend(["--cpus", cpus])
+    if read_only:
+        flags.extend(["--read-only", "--tmpfs", TMPFS_TMP_SPEC])
+    return flags
 
 
 def _bind_mount_arg(
@@ -1253,12 +1596,86 @@ def _bind_mount_arg(
     return arg
 
 
+def build_network_create_command(network_name: str) -> list[str]:
+    """Build docker network create argv for an internal network."""
+    return ["docker", "network", "create", "--internal", network_name]
+
+
+def build_network_connect_command(network_name: str, container_name: str) -> list[str]:
+    """Build docker network connect argv to attach a container to a network."""
+    return ["docker", "network", "connect", network_name, container_name]
+
+
+def build_network_rm_command(network_name: str) -> list[str]:
+    """Build docker network rm argv."""
+    return ["docker", "network", "rm", network_name]
+
+
+def build_proxy_command(
+    proxy_name: str,
+    network_name: str,
+    image: str,
+    *,
+    upstream_url: Optional[str] = None,
+    mode: str = "proxy",
+    base_path: str = "/v1",
+    capture_dir: Optional[Path] = None,
+    idle_timeout_sec: Optional[str] = None,
+    resolve: bool = True,
+) -> list[str]:
+    """Build detached docker run argv for eval-proxy.mjs (proxy or capture mode)."""
+    cmd = [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        proxy_name,
+        "--network",
+        network_name,
+        "--network-alias",
+        PROXY_ALIAS,
+    ]
+    if mode == "capture":
+        cmd.extend(_host_user_args())
+    cmd.extend(_hardening_flags(pids_limit=PROXY_PIDS_LIMIT, read_only=True))
+    if mode == "capture":
+        if capture_dir is None:
+            raise ValueError("capture_dir is required in capture mode")
+        env_base_path = base_path if base_path else "/"
+        cmd.extend(
+            [
+                "-e",
+                "EVAL_PROXY_MODE=capture",
+                "-e",
+                f"EVAL_PROXY_BASE_PATH={env_base_path}",
+                "--mount",
+                _bind_mount_arg(capture_dir, "/capture", readonly=False, resolve=resolve),
+            ]
+        )
+    else:
+        if not upstream_url:
+            raise ValueError("upstream_url is required in proxy mode")
+        cmd.extend(
+            [
+                "-e",
+                "EVAL_API_KEY",
+                "-e",
+                f"EVAL_UPSTREAM_URL={upstream_url}",
+            ]
+        )
+        if idle_timeout_sec is not None:
+            cmd.extend(["-e", f"EVAL_PROXY_IDLE_TIMEOUT_SEC={idle_timeout_sec}"])
+    cmd.extend([image, "node", "/usr/local/bin/eval-proxy.mjs"])
+    return cmd
+
+
 def build_hook_command(
     container_name: str,
     setup_dir: Path,
     agent_dir: Path,
     image: str,
     *,
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
     resolve: bool = True,
 ) -> list[str]:
     """Build docker run argv for setup hook (without EVAL_API_KEY)."""
@@ -1268,6 +1685,7 @@ def build_hook_command(
         "--rm",
         "--name",
         container_name,
+        *_hardening_flags(pids_limit=pids_limit),
         *_host_user_args(),
         "-e",
         "HOME=/pi-agent",
@@ -1293,15 +1711,22 @@ def build_agent_command(
     prompt_text: str,
     thinking: Optional[str] = None,
     *,
+    network_name: Optional[str] = None,
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    memory: Optional[str] = None,
+    cpus: Optional[str] = None,
     resolve: bool = True,
 ) -> list[str]:
-    """Build docker run argv for the agent container."""
+    """Build docker run argv for the hardened internal-network agent container."""
+    net_args = ["--network", network_name] if network_name else []
     cmd = [
         "docker",
         "run",
         "--rm",
         "--name",
         container_name,
+        *net_args,
+        *_hardening_flags(pids_limit=pids_limit, memory=memory, cpus=cpus),
         *_host_user_args(),
         "-e",
         "HOME=/pi-agent",
@@ -1332,9 +1757,12 @@ def build_grade_command(
     grade_dir: Path,
     image: str,
     *,
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    memory: Optional[str] = None,
+    cpus: Optional[str] = None,
     resolve: bool = True,
 ) -> list[str]:
-    """Build docker run argv for the network-isolated grading container."""
+    """Build docker run argv for the hardened network-isolated grading container."""
     return [
         "docker",
         "run",
@@ -1343,6 +1771,9 @@ def build_grade_command(
         container_name,
         "--network",
         "none",
+        *_hardening_flags(
+            pids_limit=pids_limit, memory=memory, cpus=cpus, read_only=True
+        ),
         *_host_user_args(),
         "-w",
         "/grade",
@@ -1389,6 +1820,289 @@ def docker_kill_container(container_name: str) -> None:
         pass
 
 
+def docker_rm_container(container_name: str) -> None:
+    """Best-effort synchronous docker rm -f by container name."""
+    try:
+        subprocess.run(
+            [_docker_bin(), "rm", "-f", container_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def docker_rm_network(
+    network_name: str,
+    retries: int = NETWORK_RM_RETRIES,
+    backoff_sec: float = NETWORK_RM_BACKOFF_SEC,
+) -> None:
+    """Best-effort docker network rm with retry for releasing active endpoints."""
+    for attempt in range(max(1, retries)):
+        try:
+            proc = subprocess.run(
+                _resolve_docker_cmd(build_network_rm_command(network_name)),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if proc.returncode == 0:
+            return
+        err = proc.stderr.lower()
+        if "not found" in err or "no such network" in err:
+            return
+        if attempt + 1 < retries:
+            time.sleep(backoff_sec)
+
+
+def read_container_logs(
+    container_name: str, secret: Optional[str] = None
+) -> str:
+    """Read combined stdout/stderr logs of a container, scrubbed of secret."""
+    try:
+        proc = subprocess.run(
+            [_docker_bin(), "logs", container_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    return scrub_secret(combined, secret)
+
+
+def is_proxy_running(proxy_name: str) -> bool:
+    """Return True when the named proxy container is currently running."""
+    try:
+        proc = subprocess.run(
+            [_docker_bin(), "inspect", "-f", "{{.State.Running}}", proxy_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def parse_proxy_ready_line(logs: str) -> Optional[str]:
+    """Extract '<ip>:<port>' from a 'READY <ip>:<port>' proxy log line."""
+    match = re.search(r"(?m)^READY (\S+:\d+)\s*$", logs)
+    return match.group(1) if match else None
+
+
+def wait_for_proxy_ready(
+    proxy_name: str,
+    timeout_sec: float = PROXY_READY_TIMEOUT_SEC,
+    secret: Optional[str] = None,
+) -> str:
+    """Wait until the proxy prints READY <ip>:<port> before bridge is connected."""
+    deadline = time.monotonic() + timeout_sec
+    last_logs = ""
+    while True:
+        last_logs = read_container_logs(proxy_name, secret=secret)
+        addr = parse_proxy_ready_line(last_logs)
+        if addr is not None:
+            return addr
+        if not is_proxy_running(proxy_name):
+            raise ConfigError(
+                f"Proxy container {proxy_name} exited before becoming ready: {last_logs.strip()}"
+            )
+        if time.monotonic() >= deadline:
+            raise ConfigError(
+                f"Proxy container {proxy_name} did not report READY within {timeout_sec:.0f}s: "
+                f"{last_logs.strip()}"
+            )
+        time.sleep(PROXY_READY_POLL_INTERVAL_SEC)
+
+
+def check_proxy_dns(
+    proxy_name: str,
+    hostname: str,
+    secret: Optional[str] = None,
+) -> None:
+    """Verify the proxy container can resolve hostname after connecting to bridge."""
+    if is_ip_address(hostname):
+        return
+    js = (
+        "const dns=require('node:dns');"
+        "dns.lookup(process.argv[1],(err)=>{"
+        "if(err){console.error(err.code||err.message);process.exit(1);}"
+        "});"
+    )
+    try:
+        proc = subprocess.run(
+            [_docker_bin(), "exec", proxy_name, "node", "-e", js, hostname],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=PROXY_DNS_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError(
+            f"Proxy container could not resolve upstream hostname {hostname!r}: DNS lookup timed out"
+        ) from exc
+    except OSError as exc:
+        raise ConfigError(
+            f"Failed to run DNS check in proxy container for {hostname!r}: {exc}"
+        ) from exc
+    if proc.returncode != 0:
+        detail = scrub_secret((proc.stderr or proc.stdout).strip(), secret)
+        raise ConfigError(
+            f"Proxy container cannot resolve upstream hostname {hostname!r}: {detail}"
+        )
+
+
+def _append_proxy_log(logs_dir: Optional[Path], content: str) -> None:
+    if logs_dir is None or not content:
+        return
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / "proxy.log"
+    with log_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
+        if not content.endswith("\n"):
+            handle.write("\n")
+
+
+class ProxySession:
+    """Manages an internal Docker network and eval-proxy container lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        image: str,
+        tracker: ActiveContainerTracker,
+        mode: str = "proxy",
+        upstream: Optional[UpstreamUrl] = None,
+        api_key: Optional[str] = None,
+        base_path: str = "/v1",
+        capture_dir: Optional[Path] = None,
+        idle_timeout_sec: Optional[str] = None,
+        logs_dir: Optional[Path] = None,
+        network_name: Optional[str] = None,
+        proxy_name: Optional[str] = None,
+    ) -> None:
+        self.image = image
+        self.tracker = tracker
+        self.mode = mode
+        self.upstream = upstream
+        self.api_key = api_key
+        self.base_path = base_path
+        self.capture_dir = capture_dir
+        self.idle_timeout_sec = idle_timeout_sec
+        self.logs_dir = logs_dir
+        self.network_name = network_name or make_network_name()
+        self.proxy_name = proxy_name or make_proxy_name()
+        self.ready_addr: Optional[str] = None
+        self._active = False
+
+    def _start_proxy_container(self) -> None:
+        self.tracker.set_proxy(self.proxy_name)
+        proxy_cmd = _resolve_docker_cmd(
+            build_proxy_command(
+                self.proxy_name,
+                self.network_name,
+                self.image,
+                upstream_url=self.upstream.raw if self.upstream is not None else None,
+                mode=self.mode,
+                base_path=self.base_path,
+                capture_dir=self.capture_dir,
+                idle_timeout_sec=self.idle_timeout_sec,
+            )
+        )
+        run_proc = subprocess.run(
+            proxy_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if run_proc.returncode != 0:
+            detail = scrub_secret((run_proc.stderr or run_proc.stdout).strip(), self.api_key)
+            raise ConfigError(f"Failed to start proxy container {self.proxy_name}: {detail}")
+
+        self.ready_addr = wait_for_proxy_ready(self.proxy_name, secret=self.api_key)
+
+        if self.mode == "proxy":
+            conn_proc = subprocess.run(
+                _resolve_docker_cmd(build_network_connect_command("bridge", self.proxy_name)),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if conn_proc.returncode != 0:
+                detail = scrub_secret(
+                    (conn_proc.stderr or conn_proc.stdout).strip(), self.api_key
+                )
+                raise ConfigError(
+                    f"Failed to connect proxy container {self.proxy_name} to bridge: {detail}"
+                )
+            assert self.upstream is not None
+            check_proxy_dns(self.proxy_name, self.upstream.hostname, secret=self.api_key)
+
+    def start(self) -> None:
+        """Pre-register resources, create the internal network, and start the proxy."""
+        self.tracker.set_network(self.network_name)
+        self.tracker.set_proxy(self.proxy_name)
+        self._active = True
+        net_proc = subprocess.run(
+            _resolve_docker_cmd(build_network_create_command(self.network_name)),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if net_proc.returncode != 0:
+            detail = scrub_secret((net_proc.stderr or net_proc.stdout).strip(), self.api_key)
+            raise ConfigError(
+                f"Failed to create internal network {self.network_name}: {detail}"
+            )
+        self._start_proxy_container()
+
+    def ensure_alive(self) -> None:
+        """Recreate the proxy container if it exited unexpectedly."""
+        if is_proxy_running(self.proxy_name):
+            return
+        if self.mode == "proxy":
+            _append_proxy_log(
+                self.logs_dir, read_container_logs(self.proxy_name, secret=self.api_key)
+            )
+        docker_rm_container(self.proxy_name)
+        self._start_proxy_container()
+
+    def stop(self, *, save_logs: bool = True) -> None:
+        """Capture proxy logs, force-remove the proxy, and remove the internal network."""
+        if not self._active:
+            return
+        self._active = False
+        proxy_name, network_name = self.tracker.take_proxy_and_network()
+        if proxy_name:
+            if save_logs and self.mode == "proxy":
+                _append_proxy_log(
+                    self.logs_dir, read_container_logs(proxy_name, secret=self.api_key)
+                )
+            docker_rm_container(proxy_name)
+        if network_name:
+            docker_rm_network(network_name)
+
+
 def parse_list_models_output(output: str, model_id: str) -> bool:
     """Return True if pi --list-models eval output includes eval/<model_id>."""
     for line in output.splitlines():
@@ -1403,6 +2117,7 @@ def _run_docker_captured(
     container_name: str,
     timeout: int,
     tracker: Optional[ActiveContainerTracker] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a short docker container and capture its output.
 
@@ -1411,6 +2126,7 @@ def _run_docker_captured(
     """
     proc = subprocess.Popen(
         cmd,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1492,12 +2208,14 @@ def run_preflight(
     template_path: Optional[Path],
     api_key: str,
     tracker: Optional[ActiveContainerTracker] = None,
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
 ) -> str:
     """Verify Docker daemon, image, absence of running eval containers, and model.
 
     Returns the stripped output of ``pi --version`` inside the image, or ``""``
     if the version check fails.
     """
+    upstream = parse_upstream_url(base_url)
     _check_docker_and_image(image, secret=api_key)
 
     ps_proc = subprocess.run(
@@ -1522,7 +2240,7 @@ def run_preflight(
         )
 
     models_doc = generate_models_json(
-        base_url=base_url,
+        base_url=upstream.proxy_base_url,
         model_id=model_id,
         setup_models_path=None,
         template_path=template_path,
@@ -1539,6 +2257,9 @@ def run_preflight(
             "--rm",
             "--name",
             cname,
+            "--network",
+            "none",
+            *_hardening_flags(pids_limit=pids_limit),
             *_host_user_args(),
             "-e",
             "HOME=/pi-agent",
@@ -1555,7 +2276,13 @@ def run_preflight(
             "eval",
         ]
         try:
-            proc = _run_docker_captured(cmd, cname, timeout=60, tracker=tracker)
+            proc = _run_docker_captured(
+                cmd,
+                cname,
+                timeout=60,
+                tracker=tracker,
+                env=make_agent_env(),
+            )
         except subprocess.TimeoutExpired as exc:
             # _run_docker_captured already killed the container.
             raise ConfigError("Preflight model check timed out") from exc
@@ -1572,12 +2299,14 @@ def run_preflight(
 
 
 class ActiveContainerTracker:
-    """Tracks the currently running container name so interrupts clean it up."""
+    """Tracks active containers, proxy, and internal network for cleanup."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.container_name: Optional[str] = None
         self.process: Optional[subprocess.Popen[Any]] = None
+        self.proxy_name: Optional[str] = None
+        self.network_name: Optional[str] = None
 
     def set(
         self, container_name: Optional[str], process: Optional[subprocess.Popen[Any]]
@@ -1586,10 +2315,30 @@ class ActiveContainerTracker:
             self.container_name = container_name
             self.process = process
 
+    def set_proxy(self, proxy_name: Optional[str]) -> None:
+        with self._lock:
+            self.proxy_name = proxy_name
+
+    def set_network(self, network_name: Optional[str]) -> None:
+        with self._lock:
+            self.network_name = network_name
+
+    def take_proxy_and_network(self) -> tuple[Optional[str], Optional[str]]:
+        with self._lock:
+            proxy_name = self.proxy_name
+            network_name = self.network_name
+            self.proxy_name = None
+            self.network_name = None
+            return proxy_name, network_name
+
     def cleanup(self) -> None:
         with self._lock:
             cname = self.container_name
             proc = self.process
+            proxy_name = self.proxy_name
+            network_name = self.network_name
+            self.proxy_name = None
+            self.network_name = None
         if cname:
             docker_kill_container(cname)
         if proc is not None and proc.poll() is None:
@@ -1598,6 +2347,10 @@ class ActiveContainerTracker:
                 proc.wait(timeout=5)
             except (OSError, subprocess.SubprocessError):
                 pass
+        if proxy_name:
+            docker_rm_container(proxy_name)
+        if network_name:
+            docker_rm_network(network_name)
 
 
 def _stream_pipe_to_file(
@@ -1647,6 +2400,7 @@ def _run_container_streaming(
     collect_stdout: bool = False,
     max_tokens: int = 0,
     budget_exceeded: Optional[threading.Event] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> tuple[int, bool, float, list[str]]:
     """Run a container, stream stdout/stderr line by line, and enforce timeout/budget."""
     collected: list[str] = []
@@ -1673,6 +2427,7 @@ def _run_container_streaming(
     deadline = (start + timeout_sec) if timeout_sec is not None else None
     proc = subprocess.Popen(
         _resolve_docker_cmd(cmd),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1748,6 +2503,11 @@ def execute_single_run(
     pricing: Optional[PricingConfig] = None,
     pi_version: str = "",
     max_tokens: int = 0,
+    network_name: Optional[str] = None,
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    memory: Optional[str] = None,
+    cpus: Optional[str] = None,
+    hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
 ) -> ResultRow:
     """Execute hook (if present), agent container, and grading container for one run."""
     setup_dir = setups_dir / spec.setup
@@ -1755,10 +2515,11 @@ def execute_single_run(
     prompt_text = validate_task(task_dir)
     task_settings = load_task_agent_settings(task_dir, model_id=model_id)
     min_compactions = load_task_requirements(task_dir)
+    upstream = parse_upstream_url(base_url)
 
     setup_models_path = setup_dir / "models.json"
     models_doc = generate_models_json(
-        base_url=base_url,
+        base_url=upstream.proxy_base_url,
         model_id=model_id,
         setup_models_path=setup_models_path if setup_models_path.exists() else None,
         template_path=template_path,
@@ -1790,25 +2551,39 @@ def execute_single_run(
         hook_script = setup_dir / "hooks" / "setup.sh"
         if hook_script.is_file():
             hook_name = make_container_name("hook", spec.setup, spec.task, spec.pass_num)
-            hook_cmd = build_hook_command(hook_name, setup_dir, agent_dir, image)
+            hook_cmd = build_hook_command(
+                hook_name,
+                setup_dir,
+                agent_dir,
+                image,
+                pids_limit=pids_limit,
+            )
             hook_out_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.log"
             hook_err_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.stderr.log"
-            hook_rc, _, hook_dur, _ = _run_container_streaming(
+            effective_hook_timeout = hook_timeout_sec if hook_timeout_sec > 0 else None
+            hook_rc, hook_timed_out, hook_dur, _ = _run_container_streaming(
                 hook_cmd,
                 hook_name,
                 hook_out_log,
                 hook_err_log,
-                timeout_sec=None,
+                timeout_sec=effective_hook_timeout,
                 secret=api_key,
                 tracker=tracker,
                 collect_stdout=False,
             )
-            if hook_rc != 0:
+            if hook_timed_out or hook_rc != 0:
                 stdout_log.write_text("", encoding="utf-8")
-                stderr_log.write_text(
-                    f"Setup hook failed with exit code {hook_rc}; see {hook_err_log.name}\n",
-                    encoding="utf-8",
-                )
+                if hook_timed_out:
+                    msg = (
+                        f"Setup hook timed out after {hook_timeout_sec}s; "
+                        f"see {hook_err_log.name}\n"
+                    )
+                else:
+                    msg = (
+                        f"Setup hook failed with exit code {hook_rc}; "
+                        f"see {hook_err_log.name}\n"
+                    )
+                stderr_log.write_text(msg, encoding="utf-8")
                 hook_ci, hook_co = compute_run_costs(0, 0, 0, 0, pricing)
                 return ResultRow(
                     setup=spec.setup,
@@ -1837,7 +2612,12 @@ def execute_single_run(
             model_id,
             prompt_text,
             thinking=thinking,
+            network_name=network_name,
+            pids_limit=pids_limit,
+            memory=memory,
+            cpus=cpus,
         )
+        agent_env = make_agent_env()
         budget_exceeded = threading.Event()
         if max_tokens > 0:
             agent_rc, agent_timed_out, duration_sec, stdout_lines = (
@@ -1852,6 +2632,7 @@ def execute_single_run(
                     collect_stdout=True,
                     max_tokens=max_tokens,
                     budget_exceeded=budget_exceeded,
+                    env=agent_env,
                 )
             )
         else:
@@ -1865,6 +2646,7 @@ def execute_single_run(
                     secret=api_key,
                     tracker=tracker,
                     collect_stdout=True,
+                    env=agent_env,
                 )
             )
 
@@ -1904,6 +2686,7 @@ def execute_single_run(
             )
 
         try:
+            diff_metrics = compute_diff_metrics(task_dir / "repo", workspace_dir)
             grade_dir.mkdir(parents=True, exist_ok=True)
             shutil.copytree(workspace_dir, grade_dir / "repo", symlinks=True)
             shutil.copytree(task_dir / "tests", grade_dir / "tests", symlinks=True)
@@ -1936,7 +2719,14 @@ def execute_single_run(
             )
 
         grade_name = make_container_name("grade", spec.setup, spec.task, spec.pass_num)
-        grade_cmd = build_grade_command(grade_name, grade_dir, image)
+        grade_cmd = build_grade_command(
+            grade_name,
+            grade_dir,
+            image,
+            pids_limit=pids_limit,
+            memory=memory,
+            cpus=cpus,
+        )
         grade_err_tmp = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.grade.stderr.tmp"
         grade_rc, grade_timed_out, _, _ = _run_container_streaming(
             grade_cmd,
@@ -1960,6 +2750,7 @@ def execute_single_run(
                 gf.write(f"\n[eval_runner] Grading timed out after {grade_timeout_sec}s\n")
 
         final_status = classify_grade_outcome(grade_timed_out, grade_rc)
+        is_error = final_status == "error"
         return ResultRow(
             setup=spec.setup,
             task=spec.task,
@@ -1977,6 +2768,10 @@ def execute_single_run(
             model=model_id,
             pi_version=pi_version,
             compactions=usage.compactions,
+            lines_added=None if is_error else diff_metrics.lines_added,
+            lines_deleted=None if is_error else diff_metrics.lines_deleted,
+            files_changed=None if is_error else diff_metrics.files_changed,
+            tests_touched=None if is_error else diff_metrics.tests_touched,
         )
     finally:
         if keep_workdirs:
@@ -1999,10 +2794,15 @@ def run_dry_run(
     grade_timeout_sec: int,
     template_path: Optional[Path],
     api_key: Optional[str],
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    memory: Optional[str] = None,
+    cpus: Optional[str] = None,
+    hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
 ) -> None:
     """Validate configuration and print the execution plan without running Docker."""
+    upstream = parse_upstream_url(base_url)
     if template_path is not None:
-        load_models_template(template_path, base_url, model_id)
+        load_models_template(template_path, upstream.proxy_base_url, model_id)
     for setup in dict.fromkeys(spec.setup for spec in plan):
         validate_setup(setups_dir / setup)
     prompts: dict[str, str] = {}
@@ -2013,15 +2813,26 @@ def run_dry_run(
         spec for spec in plan if (spec.setup, spec.task, spec.pass_num) not in completed_keys
     ]
     skipped = len(plan) - len(pending)
+    net_name = make_network_name("dryrun")
+    proxy_name = make_proxy_name("dryrun")
 
     print(
         scrub_secret(
-            f"Dry run: model=eval/{model_id}, base_url={base_url}, image={image}, "
-            f"timeout={timeout_sec}s, grade_timeout={grade_timeout_sec}s",
+            f"Dry run: model=eval/{model_id}, base_url={upstream.raw}, "
+            f"proxy_url={upstream.proxy_base_url}, image={image}, "
+            f"timeout={timeout_sec}s, grade_timeout={grade_timeout_sec}s, "
+            f"hook_timeout={hook_timeout_sec}s, pids_limit={pids_limit}",
             api_key,
         )
     )
     print(f"Planned runs: {len(plan)} total ({skipped} already completed, {len(pending)} to run)")
+    print(f"network: {scrub_secret(_format_cmd_for_display(build_network_create_command(net_name)), api_key)}")
+    print(
+        f"proxy:   {scrub_secret(_format_cmd_for_display(build_proxy_command(proxy_name, net_name, image, upstream_url=upstream.raw)), api_key)}"
+    )
+    print(
+        f"connect: {scrub_secret(_format_cmd_for_display(build_network_connect_command('bridge', proxy_name)), api_key)}"
+    )
 
     for spec in plan:
         key = (spec.setup, spec.task, spec.pass_num)
@@ -2036,6 +2847,7 @@ def run_dry_run(
                 setup_dir,
                 Path("<fresh-agent-dir>"),
                 image,
+                pids_limit=pids_limit,
                 resolve=False,
             )
             print(f"  hook:  {scrub_secret(_format_cmd_for_display(hook_cmd), api_key)}")
@@ -2048,6 +2860,10 @@ def run_dry_run(
             model_id,
             prompts[spec.task],
             thinking=thinking,
+            network_name=net_name,
+            pids_limit=pids_limit,
+            memory=memory,
+            cpus=cpus,
             resolve=False,
         )
         print(
@@ -2057,9 +2873,13 @@ def run_dry_run(
             make_container_name("grade", spec.setup, spec.task, spec.pass_num, "dryrun"),
             Path("<grade-staging>"),
             image,
+            pids_limit=pids_limit,
+            memory=memory,
+            cpus=cpus,
             resolve=False,
         )
         print(f"  grade: {scrub_secret(_format_cmd_for_display(grade_cmd), api_key)}")
+    print(f"teardown: docker rm -f {proxy_name}; docker network rm {net_name}")
 
 
 @dataclass(frozen=True)
@@ -2093,113 +2913,79 @@ class SetupReportEntry:
         }
 
 
-class _CaptureState:
-    """Thread-safe container for the first captured chat completion payload."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._payload: Optional[dict[str, Any]] = None
-        self._error: Optional[str] = None
-        self.event = threading.Event()
-
-    def reset(self) -> None:
-        with self._lock:
-            self._payload = None
-            self._error = None
-            self.event.clear()
-
-    def record(self, raw_body: bytes) -> None:
-        with self._lock:
-            if self.event.is_set():
-                return
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._error = f"Captured request body is not valid JSON: {exc}"
-                self.event.set()
-                return
-            if not isinstance(parsed, dict):
-                self._error = "Captured request body must be a JSON object"
-                self.event.set()
-                return
-            # Retain only message texts and tool schemas; discard all other fields.
-            messages = parsed.get("messages")
-            tools = parsed.get("tools")
-            system_messages: list[dict[str, Any]] = []
-            if isinstance(messages, list):
-                for msg in messages:
-                    if isinstance(msg, dict) and msg.get("role") == "system":
-                        system_messages.append(
-                            {"role": "system", "content": msg.get("content", "")}
-                        )
-            clean_tools = tools if isinstance(tools, list) else []
-            self._payload = {
-                "messages": system_messages,
-                "tools": clean_tools,
-            }
-            self.event.set()
-
-    def get(self) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-        with self._lock:
-            return self._payload, self._error
+def build_report_probe_command(
+    container_name: str,
+    workspace_dir: Path,
+    setup_dir: Path,
+    agent_dir: Path,
+    image: str,
+    model_id: str,
+    *,
+    network_name: str,
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    resolve: bool = True,
+) -> list[str]:
+    """Build docker run argv for a hardened internal-network report probe container."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--network",
+        network_name,
+        *_hardening_flags(pids_limit=pids_limit),
+        *_host_user_args(),
+        "-e",
+        "HOME=/pi-agent",
+        "-e",
+        "EVAL_API_KEY",
+        "-w",
+        "/workspace",
+        "--mount",
+        _bind_mount_arg(workspace_dir, "/workspace", readonly=False, resolve=resolve),
+        "--mount",
+        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True, resolve=resolve),
+        "--mount",
+        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False, resolve=resolve),
+        image,
+        "bash",
+        "/usr/local/bin/eval-agent",
+        "--model",
+        f"eval/{model_id}",
+        "--",
+        "probe",
+    ]
 
 
-class RequestCaptureServer:
-    """Localhost-only HTTP server capturing the first /v1/chat/completions body."""
-
-    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
-        if host != "127.0.0.1":
-            raise ValueError("Capture server must bind to 127.0.0.1 only")
-        self.state = _CaptureState()
-        state = self.state
-
-        class _Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                raw_len = self.headers.get("Content-Length", "0")
-                try:
-                    content_length = max(0, int(raw_len))
-                except ValueError:
-                    content_length = 0
-                body = self.rfile.read(content_length) if content_length > 0 else b""
-                if self.path.split("?", 1)[0].rstrip("/") == "/v1/chat/completions":
-                    state.record(body)
-                # Always reject with 400 and never inspect, log, or retain headers.
-                err_body = (
-                    b'{"error":{"message":"static setup report capture",'
-                    b'"type":"invalid_request_error"}}'
-                )
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_body)))
-                self.end_headers()
-                self.wfile.write(err_body)
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                # Suppress request logging so no headers or URLs reach stderr.
-                return
-
-        self._server = http.server.ThreadingHTTPServer((host, port), _Handler)
-        self.port: int = int(self._server.server_address[1])
-        self._thread = threading.Thread(
-            target=self._server.serve_forever, daemon=True
+def _check_docker_and_image(image: str, secret: Optional[str] = None) -> None:
+    try:
+        info_proc = subprocess.run(
+            [_docker_bin(), "info"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
+    except OSError as exc:
+        raise ConfigError(f"Docker CLI could not be executed: {exc}") from exc
+    if info_proc.returncode != 0:
+        detail = scrub_secret(
+            info_proc.stderr.strip() or info_proc.stdout.strip(), secret
+        )
+        raise ConfigError(f"Docker daemon is not available: {detail}")
 
-    def start(self) -> None:
-        self._thread.start()
-
-    def reset(self) -> None:
-        self.state.reset()
-
-    def wait_for_capture(self, timeout_sec: float) -> bool:
-        return self.state.event.wait(timeout=timeout_sec)
-
-    def captured(self) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-        return self.state.get()
-
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5)
+    inspect_proc = subprocess.run(
+        [_docker_bin(), "image", "inspect", image],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if inspect_proc.returncode != 0:
+        raise ConfigError(f"Docker image not found: {image}")
 
 
 def _extract_system_prompt_text(payload: dict[str, Any]) -> str:
@@ -2341,92 +3127,6 @@ def write_setup_report_json(
         raise
 
 
-def _report_probe_uses_host_network() -> bool:
-    return sys.platform.startswith("linux")
-
-
-def build_report_probe_command(
-    container_name: str,
-    workspace_dir: Path,
-    setup_dir: Path,
-    agent_dir: Path,
-    image: str,
-    model_id: str,
-    *,
-    resolve: bool = True,
-    use_host_network: Optional[bool] = None,
-) -> list[str]:
-    """Build docker run argv for a static setup report probe container."""
-    host_net = (
-        _report_probe_uses_host_network()
-        if use_host_network is None
-        else use_host_network
-    )
-    net_args = (
-        ["--network", "host"]
-        if host_net
-        else ["--add-host", "host.docker.internal:host-gateway"]
-    )
-    return [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        container_name,
-        *net_args,
-        *_host_user_args(),
-        "-e",
-        "HOME=/pi-agent",
-        "-e",
-        "EVAL_API_KEY",
-        "-w",
-        "/workspace",
-        "--mount",
-        _bind_mount_arg(workspace_dir, "/workspace", readonly=False, resolve=resolve),
-        "--mount",
-        _bind_mount_arg(setup_dir, "/pi-setup", readonly=True, resolve=resolve),
-        "--mount",
-        _bind_mount_arg(agent_dir, "/pi-agent", readonly=False, resolve=resolve),
-        image,
-        "bash",
-        "/usr/local/bin/eval-agent",
-        "--model",
-        f"eval/{model_id}",
-        "--",
-        "probe",
-    ]
-
-
-def _check_docker_and_image(image: str, secret: Optional[str] = None) -> None:
-    try:
-        info_proc = subprocess.run(
-            [_docker_bin(), "info"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except OSError as exc:
-        raise ConfigError(f"Docker CLI could not be executed: {exc}") from exc
-    if info_proc.returncode != 0:
-        detail = scrub_secret(
-            info_proc.stderr.strip() or info_proc.stdout.strip(), secret
-        )
-        raise ConfigError(f"Docker daemon is not available: {detail}")
-
-    inspect_proc = subprocess.run(
-        [_docker_bin(), "image", "inspect", image],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if inspect_proc.returncode != 0:
-        raise ConfigError(f"Docker image not found: {image}")
-
-
 def run_setup_report(
     *,
     setups: Sequence[str],
@@ -2436,145 +3136,178 @@ def run_setup_report(
     template_path: Optional[Path],
     tracker: ActiveContainerTracker,
     timeout_sec: int = DEFAULT_REPORT_TIMEOUT,
+    base_path: str = "/v1",
+    pids_limit: int = DEFAULT_PIDS_LIMIT,
+    hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
 ) -> list[SetupReportEntry]:
-    """Probe each setup against a localhost capture server without making model calls."""
+    """Probe each setup via an internal-network capture proxy without model calls."""
     for setup in setups:
         validate_setup(setups_dir / setup)
     dummy_key = f"report-dummy-{uuid.uuid4().hex}"
     _check_docker_and_image(image, secret=dummy_key)
 
-    server = RequestCaptureServer(host="127.0.0.1", port=0)
-    server.start()
+    normalized_base_path = base_path.rstrip("/")
+    if normalized_base_path == "/":
+        normalized_base_path = ""
+    proxy_base_url = f"http://{PROXY_ALIAS}:{PROXY_PORT}{normalized_base_path}"
     entries: list[SetupReportEntry] = []
-    try:
-        use_host_network = _report_probe_uses_host_network()
-        probe_host = "127.0.0.1" if use_host_network else "host.docker.internal"
-        base_url = f"http://{probe_host}:{server.port}/v1"
-        for setup in setups:
-            setup_dir = setups_dir / setup
-            setup_models_path = setup_dir / "models.json"
-            models_doc = generate_models_json(
-                base_url=base_url,
-                model_id=model_id,
-                setup_models_path=setup_models_path if setup_models_path.exists() else None,
-                template_path=template_path,
-            )
-            temp_root = Path(
-                tempfile.mkdtemp(prefix=f"pi_eval_report_{_sanitize_name_part(setup)}_")
-            )
-            try:
-                workspace_dir = temp_root / "workspace"
-                agent_dir = temp_root / "pi-agent"
-                workspace_dir.mkdir(parents=True, exist_ok=True)
-                agent_dir.mkdir(parents=True, exist_ok=True)
-                (agent_dir / "models.json").write_text(
-                    json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
-                )
 
-                hook_script = setup_dir / "hooks" / "setup.sh"
-                if hook_script.is_file():
-                    hook_name = make_container_name("report-hook", setup, "probe", 1)
-                    hook_cmd = build_hook_command(hook_name, setup_dir, agent_dir, image)
-                    hook_out = temp_root / "hook.log"
-                    hook_err = temp_root / "hook.stderr.log"
-                    hook_rc, _, _, _ = _run_container_streaming(
-                        hook_cmd,
-                        hook_name,
-                        hook_out,
-                        hook_err,
-                        timeout_sec=None,
-                        secret=dummy_key,
-                        tracker=tracker,
-                        collect_stdout=False,
-                    )
-                    if hook_rc != 0:
-                        detail = ""
-                        if hook_err.is_file():
-                            detail = scrub_secret(
-                                hook_err.read_text(encoding="utf-8", errors="replace").strip(),
-                                dummy_key,
-                            )
-                        raise ConfigError(
-                            f"Setup hook failed for {setup} (exit {hook_rc}): {detail}"
+    for setup in setups:
+        setup_dir = setups_dir / setup
+        setup_models_path = setup_dir / "models.json"
+        models_doc = generate_models_json(
+            base_url=proxy_base_url,
+            model_id=model_id,
+            setup_models_path=setup_models_path if setup_models_path.exists() else None,
+            template_path=template_path,
+        )
+        temp_root = Path(
+            tempfile.mkdtemp(prefix=f"pi_eval_report_{_sanitize_name_part(setup)}_")
+        )
+        session: Optional[ProxySession] = None
+        try:
+            workspace_dir = temp_root / "workspace"
+            agent_dir = temp_root / "pi-agent"
+            capture_dir = temp_root / "capture"
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            capture_dir.mkdir(parents=True, exist_ok=True)
+            (agent_dir / "models.json").write_text(
+                json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
+            )
+
+            hook_script = setup_dir / "hooks" / "setup.sh"
+            if hook_script.is_file():
+                hook_name = make_container_name("report-hook", setup, "probe", 1)
+                hook_cmd = build_hook_command(
+                    hook_name,
+                    setup_dir,
+                    agent_dir,
+                    image,
+                    pids_limit=pids_limit,
+                )
+                hook_out = temp_root / "hook.log"
+                hook_err = temp_root / "hook.stderr.log"
+                effective_hook_timeout = hook_timeout_sec if hook_timeout_sec > 0 else None
+                hook_rc, hook_timed_out, _, _ = _run_container_streaming(
+                    hook_cmd,
+                    hook_name,
+                    hook_out,
+                    hook_err,
+                    timeout_sec=effective_hook_timeout,
+                    secret=dummy_key,
+                    tracker=tracker,
+                    collect_stdout=False,
+                )
+                if hook_timed_out or hook_rc != 0:
+                    detail = ""
+                    if hook_err.is_file():
+                        detail = scrub_secret(
+                            hook_err.read_text(encoding="utf-8", errors="replace").strip(),
+                            dummy_key,
                         )
+                    reason = (
+                        f"timed out after {hook_timeout_sec}s"
+                        if hook_timed_out
+                        else f"exit {hook_rc}"
+                    )
+                    raise ConfigError(
+                        f"Setup hook failed for {setup} ({reason}): {detail}"
+                    )
 
-                packages = _read_setup_packages(agent_dir, setup_dir)
-                server.reset()
-                cname = make_container_name("report", setup, "probe", 1)
-                cmd = _resolve_docker_cmd(
-                    build_report_probe_command(
-                        cname,
-                        workspace_dir,
-                        setup_dir,
-                        agent_dir,
-                        image,
-                        model_id,
-                        use_host_network=use_host_network,
-                    )
+            packages = _read_setup_packages(agent_dir, setup_dir)
+            session = ProxySession(
+                image=image,
+                tracker=tracker,
+                mode="capture",
+                api_key=dummy_key,
+                base_path=normalized_base_path or "/",
+                capture_dir=capture_dir,
+            )
+            session.start()
+
+            capture_file = capture_dir / "request.json"
+            cname = make_container_name("report", setup, "probe", 1)
+            cmd = _resolve_docker_cmd(
+                build_report_probe_command(
+                    cname,
+                    workspace_dir,
+                    setup_dir,
+                    agent_dir,
+                    image,
+                    model_id,
+                    network_name=session.network_name,
+                    pids_limit=pids_limit,
                 )
-                probe_env = os.environ.copy()
-                probe_env["EVAL_API_KEY"] = dummy_key
-                out_log = temp_root / "probe.stdout.log"
-                err_log = temp_root / "probe.stderr.log"
-                with out_log.open("wb") as out_handle, err_log.open("wb") as err_handle:
-                    proc = subprocess.Popen(
-                        cmd,
-                        env=probe_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_handle,
-                        stderr=err_handle,
-                    )
-                    tracker.set(cname, proc)
+            )
+            probe_env = make_agent_env(dummy_key=dummy_key)
+            out_log = temp_root / "probe.stdout.log"
+            err_log = temp_root / "probe.stderr.log"
+            captured = False
+            with out_log.open("wb") as out_handle, err_log.open("wb") as err_handle:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=probe_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_handle,
+                    stderr=err_handle,
+                )
+                tracker.set(cname, proc)
+                try:
+                    deadline = time.monotonic() + timeout_sec
+                    while time.monotonic() < deadline:
+                        if capture_file.is_file():
+                            captured = True
+                            break
+                        if proc.poll() is not None:
+                            captured = capture_file.is_file()
+                            break
+                        time.sleep(STREAM_POLL_INTERVAL_SEC)
+                finally:
+                    docker_kill_container(cname)
                     try:
-                        deadline = time.monotonic() + timeout_sec
-                        captured = False
-                        while time.monotonic() < deadline:
-                            remaining = max(0.05, min(0.2, deadline - time.monotonic()))
-                            if server.wait_for_capture(remaining):
-                                captured = True
-                                break
-                            if proc.poll() is not None:
-                                break
-                    finally:
-                        docker_kill_container(cname)
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
                         try:
-                            proc.wait(timeout=10)
+                            proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                pass
-                        tracker.set(None, None)
+                            pass
+                    tracker.set(None, None)
 
-                if not captured:
-                    err_detail = err_log.read_text(encoding="utf-8", errors="replace").strip()
-                    out_detail = out_log.read_text(encoding="utf-8", errors="replace").strip()
-                    if not err_detail and out_detail:
-                        err_detail = out_detail[-1000:]
-                    detail = scrub_secret(err_detail, dummy_key)
-                    raise ConfigError(
-                        f"Static setup report did not capture a request for {setup} "
-                        f"within {timeout_sec}s. {detail}".strip()
-                    )
-
-                payload, cap_err = server.captured()
-                if cap_err is not None or payload is None:
-                    raise ConfigError(
-                        f"Static setup report capture failed for {setup}: {cap_err or 'empty payload'}"
-                    )
-                entries.append(
-                    parse_captured_request(
-                        setup=setup,
-                        payload=payload,
-                        agent_dir=agent_dir,
-                        packages=packages,
-                    )
+            if not captured:
+                err_detail = err_log.read_text(encoding="utf-8", errors="replace").strip()
+                out_detail = out_log.read_text(encoding="utf-8", errors="replace").strip()
+                if not err_detail and out_detail:
+                    err_detail = out_detail[-1000:]
+                detail = scrub_secret(err_detail, dummy_key)
+                raise ConfigError(
+                    f"Static setup report did not capture a request for {setup} "
+                    f"within {timeout_sec}s. {detail}".strip()
                 )
-            finally:
-                shutil.rmtree(temp_root, ignore_errors=True)
-    finally:
-        server.close()
+
+            try:
+                payload = json.loads(capture_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ConfigError(
+                    f"Static setup report capture failed for {setup}: {exc}"
+                ) from exc
+            if not isinstance(payload, dict):
+                raise ConfigError(
+                    f"Static setup report capture failed for {setup}: invalid JSON object"
+                )
+            entries.append(
+                parse_captured_request(
+                    setup=setup,
+                    payload=payload,
+                    agent_dir=agent_dir,
+                    packages=packages,
+                )
+            )
+        finally:
+            if session is not None:
+                session.stop(save_logs=False)
+            shutil.rmtree(temp_root, ignore_errors=True)
     return entries
 
 
@@ -2662,6 +3395,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Per-run token budget cap (0 disables cap; default: {DEFAULT_MAX_TOKENS})",
     )
     parser.add_argument(
+        "--pids-limit",
+        type=int,
+        default=DEFAULT_PIDS_LIMIT,
+        help=f"Container PID limit (0 disables limit; default: {DEFAULT_PIDS_LIMIT})",
+    )
+    parser.add_argument(
+        "--memory",
+        type=str,
+        default=None,
+        help="Optional Docker memory limit for agent and grading containers (sets equal --memory-swap)",
+    )
+    parser.add_argument(
+        "--cpus",
+        type=str,
+        default=None,
+        help="Optional Docker CPU quota for agent and grading containers",
+    )
+    parser.add_argument(
+        "--hook-timeout",
+        type=int,
+        default=DEFAULT_HOOK_TIMEOUT,
+        help=f"Setup hook timeout in seconds (0 disables timeout; default: {DEFAULT_HOOK_TIMEOUT})",
+    )
+    parser.add_argument(
         "--thinking",
         choices=THINKING_LEVELS,
         default=None,
@@ -2699,14 +3456,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise ConfigError("--grade-timeout must be at least 1")
         if args.max_tokens < 0:
             raise ConfigError("--max-tokens must be 0 or greater")
+        pids_limit = validate_pids_limit(args.pids_limit)
+        memory_limit = validate_memory_limit(args.memory)
+        cpus_limit = validate_cpus_limit(args.cpus)
+        hook_timeout = validate_hook_timeout(args.hook_timeout)
+        idle_timeout_sec = parse_optional_idle_timeout_sec(
+            os.environ.get("EVAL_PROXY_IDLE_TIMEOUT_SEC")
+        )
         if args.report_json is not None and not args.report_setups:
             raise ConfigError("--report-json requires --report-setups")
 
         if args.report_setups:
             setup_filter = parse_filter_arg(args.setups)
             setups = discover_setups(args.setups_dir, setup_filter)
+            upstream = parse_upstream_url(base_url)
             if args.models_template is not None:
-                load_models_template(args.models_template, DEFAULT_BASE_URL, model_id)
+                load_models_template(args.models_template, upstream.proxy_base_url, model_id)
             tracker = ActiveContainerTracker()
             prev_sigterm = None
             if hasattr(signal, "SIGTERM"):
@@ -2721,6 +3486,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     model_id=model_id,
                     template_path=args.models_template,
                     tracker=tracker,
+                    base_path=upstream.base_path,
+                    pids_limit=pids_limit,
+                    hook_timeout_sec=hook_timeout,
                 )
             except KeyboardInterrupt:
                 tracker.cleanup()
@@ -2748,6 +3516,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(format_summary(existing_rows))
             return 0
 
+        upstream = parse_upstream_url(base_url)
         pricing = load_pricing_from_env()
         setup_filter = parse_filter_arg(args.setups)
         task_filter = parse_filter_arg(args.tasks)
@@ -2762,13 +3531,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 setups_dir=args.setups_dir,
                 tasks_dir=args.tasks_dir,
                 image=args.image,
-                base_url=base_url,
+                base_url=upstream.raw,
                 model_id=model_id,
                 thinking=args.thinking,
                 timeout_sec=args.timeout,
                 grade_timeout_sec=args.grade_timeout,
                 template_path=args.models_template,
                 api_key=api_key or None,
+                pids_limit=pids_limit,
+                memory=memory_limit,
+                cpus=cpus_limit,
+                hook_timeout_sec=hook_timeout,
             )
             return 0
 
@@ -2778,7 +3551,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
         if args.models_template is not None:
-            load_models_template(args.models_template, base_url, model_id)
+            load_models_template(args.models_template, upstream.proxy_base_url, model_id)
         for setup in setups:
             validate_setup(args.setups_dir / setup)
         for task in tasks:
@@ -2803,20 +3576,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
 
         had_error = False
+        proxy_session: Optional[ProxySession] = None
         try:
             pi_version = run_preflight(
                 image=args.image,
-                base_url=base_url,
+                base_url=upstream.raw,
                 model_id=model_id,
                 template_path=args.models_template,
                 api_key=api_key,
                 tracker=tracker,
+                pids_limit=pids_limit,
             )
+
+            proxy_session = ProxySession(
+                image=args.image,
+                tracker=tracker,
+                mode="proxy",
+                upstream=upstream,
+                api_key=api_key,
+                idle_timeout_sec=idle_timeout_sec,
+                logs_dir=DEFAULT_LOGS_DIR,
+            )
+            proxy_session.start()
 
             if had_torn_last_line:
                 rewrite_clean_results(args.results, existing_rows, secret=api_key)
 
             for spec in pending:
+                proxy_session.ensure_alive()
                 print(
                     f"Running {spec.setup} / {spec.task} / pass {spec.pass_num}...",
                     flush=True,
@@ -2827,7 +3614,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     tasks_dir=args.tasks_dir,
                     logs_dir=DEFAULT_LOGS_DIR,
                     image=args.image,
-                    base_url=base_url,
+                    base_url=upstream.raw,
                     model_id=model_id,
                     thinking=args.thinking,
                     timeout_sec=args.timeout,
@@ -2839,6 +3626,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     pricing=pricing,
                     pi_version=pi_version,
                     max_tokens=args.max_tokens,
+                    network_name=proxy_session.network_name,
+                    pids_limit=pids_limit,
+                    memory=memory_limit,
+                    cpus=cpus_limit,
+                    hook_timeout_sec=hook_timeout,
                 )
                 append_result_row(args.results, row, secret=api_key)
                 existing_rows.append(row)
@@ -2854,9 +3646,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("\nInterrupted; cleaned up active container.", file=sys.stderr)
             return 130
         except BaseException:
+            if proxy_session is not None:
+                proxy_session.stop(save_logs=True)
             tracker.cleanup()
             raise
         finally:
+            if proxy_session is not None:
+                proxy_session.stop(save_logs=True)
             if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
                 signal.signal(signal.SIGTERM, prev_sigterm)
 

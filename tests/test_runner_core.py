@@ -113,11 +113,11 @@ class CsvAndResumeTests(unittest.TestCase):
             self.assertEqual(lines[0].split(","), eval_runner.CSV_COLUMNS)
             self.assertEqual(
                 lines[1],
-                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160,,,,,0",
+                "stock-pi,task_01,1,true,12.3,100,20,passed,50,10,160,,,,,0,,,,",
             )
             self.assertEqual(
                 lines[2],
-                "custom,task_01,1,false,5.0,40,5,failed,0,0,40,,,,,0",
+                "custom,task_01,1,false,5.0,40,5,failed,0,0,40,,,,,0,,,,",
             )
 
     def test_csv_supports_11_and_13_column_legacy_rows_and_15_column_rows(self) -> None:
@@ -205,7 +205,60 @@ class CsvAndResumeTests(unittest.TestCase):
             self.assertEqual(len(rows2), 2)
             self.assertEqual(rows2[1].compactions, 3)
             self.assertEqual(rows2[1].status, "budget")
+            self.assertIsNone(rows2[1].lines_added)
+            self.assertIsNone(rows2[1].tests_touched)
             self.assertIn(("s2", "t2", 1), completed2)
+
+    def test_csv_supports_16_and_20_column_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "results.csv"
+            content = "\n".join(
+                [
+                    ",".join(eval_runner.CSV_COLUMNS_16),
+                    "s1,t1,1,true,1.0,10,5,passed,2,1,13,0.0010000000,0.0020000000,m1,1.10.0,1",
+                ]
+            )
+            csv_path.write_text(content + "\n", encoding="utf-8")
+            rows, completed = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].compactions, 1)
+            self.assertIsNone(rows[0].lines_added)
+            self.assertIsNone(rows[0].lines_deleted)
+            self.assertIsNone(rows[0].files_changed)
+            self.assertIsNone(rows[0].tests_touched)
+            self.assertIn(("s1", "t1", 1), completed)
+
+            r20_filled = eval_runner.ResultRow(
+                "s2", "t2", 1, True, 3.0, 100, 50, "passed", 10, 5, 115,
+                0.001, 0.002, "m1", "1.10.0", 2, 12, 4, 3, True,
+            )
+            r20_empty = eval_runner.ResultRow(
+                "s3", "t2", 1, False, 5.0, 100, 50, "timeout", 0, 0, 100,
+                0.001, 0.002, "m1", "1.10.0", 0, None, None, None, None,
+            )
+            eval_runner.append_result_row(csv_path, r20_filled)
+            eval_runner.append_result_row(csv_path, r20_empty)
+            rows2, _ = eval_runner.load_results(csv_path)
+            self.assertEqual(len(rows2), 3)
+            self.assertEqual(
+                (rows2[1].lines_added, rows2[1].lines_deleted, rows2[1].files_changed, rows2[1].tests_touched),
+                (12, 4, 3, True),
+            )
+            self.assertEqual(
+                (rows2[2].lines_added, rows2[2].lines_deleted, rows2[2].files_changed, rows2[2].tests_touched),
+                (None, None, None, None),
+            )
+
+            # Partial empty/filled diff columns must fail validation.
+            bad_csv = Path(tmp) / "bad.csv"
+            bad_csv.write_text(
+                ",".join(eval_runner.CSV_COLUMNS)
+                + "\ns1,t1,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0,1,,,\n"
+                + "s2,t1,1,true,1.0,1,1,passed,0,0,1,,,m,1.10.0,0,1,0,1,false\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(eval_runner.ConfigError):
+                eval_runner.load_results(bad_csv)
 
     def test_resume_keys_completed_vs_error_duplicates_legacy_and_torn_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1082,97 +1135,291 @@ class SetupReportUnitTests(unittest.TestCase):
             self.assertEqual(fallback_entry.skills, 1)
             self.assertEqual(fallback_entry.skills_source, "agent_dir")
 
-    def test_capture_server_discards_headers_and_secrets(self) -> None:
-        import urllib.error
-        import urllib.request
-
-        secret_value = "sk-should-never-be-stored-or-logged"
-        server = eval_runner.RequestCaptureServer(host="127.0.0.1", port=0)
-        server.start()
-        try:
-            body = json.dumps(
-                {
-                    "model": "eval/x",
-                    "messages": [
-                        {"role": "system", "content": "System text here"},
-                        {"role": "user", "content": "probe"},
-                    ],
-                    "tools": [
-                        {"type": "function", "function": {"name": "read", "parameters": {}}}
-                    ],
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{server.port}/v1/chat/completions",
-                data=body,
-                method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {secret_value}",
-                },
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req, timeout=5)
-            self.assertEqual(ctx.exception.code, 400)
-
-            self.assertTrue(server.wait_for_capture(2.0))
-            payload, err = server.captured()
-            self.assertIsNone(err)
-            assert payload is not None
-
-            serialized_payload = json.dumps(payload)
-            self.assertNotIn("Authorization", serialized_payload)
-            self.assertNotIn(secret_value, serialized_payload)
-            self.assertIn("System text here", serialized_payload)
-
-            entry = eval_runner.parse_captured_request("stock-pi", payload)
-            with tempfile.TemporaryDirectory() as tmp:
-                report_path = Path(tmp) / "report.json"
-                eval_runner.write_setup_report_json(report_path, [entry])
-                raw_json = report_path.read_text(encoding="utf-8")
-                self.assertNotIn("Authorization", raw_json)
-                self.assertNotIn(secret_value, raw_json)
-        finally:
-            server.close()
-
-    def test_capture_server_rejects_non_loopback_bind(self) -> None:
-        with self.assertRaises(ValueError):
-            eval_runner.RequestCaptureServer(host="0.0.0.0", port=0)
-
-    def test_build_report_probe_command_network_mode(self) -> None:
-        linux_cmd = eval_runner.build_report_probe_command(
+    def test_build_report_probe_command_uses_internal_network_and_hardening(self) -> None:
+        cmd = eval_runner.build_report_probe_command(
             "pi-eval-report-test",
             Path("ws"),
             Path("setup"),
             Path("agent"),
             "pi-eval-runner",
             "m",
+            network_name="pi-eval-net-abc12345",
+            pids_limit=128,
             resolve=False,
-            use_host_network=True,
         )
-        self.assertIn("--network", linux_cmd)
-        self.assertIn("host", linux_cmd)
-        self.assertNotIn("--add-host", linux_cmd)
+        self.assertIn("--network", cmd)
+        self.assertEqual(cmd[cmd.index("--network") + 1], "pi-eval-net-abc12345")
+        self.assertNotIn("host", cmd)
+        self.assertNotIn("--add-host", cmd)
+        self.assertIn("--cap-drop=ALL", cmd)
+        self.assertIn("--security-opt=no-new-privileges", cmd)
+        self.assertEqual(cmd[cmd.index("--pids-limit") + 1], "128")
 
-        other_cmd = eval_runner.build_report_probe_command(
-            "pi-eval-report-test",
-            Path("ws"),
-            Path("setup"),
-            Path("agent"),
-            "pi-eval-runner",
-            "m",
-            resolve=False,
-            use_host_network=False,
-        )
-        self.assertIn("--add-host", other_cmd)
-        self.assertIn("host.docker.internal:host-gateway", other_cmd)
-        self.assertNotIn("--network", other_cmd)
-
-    def test_default_timeout_is_600(self) -> None:
+    def test_default_flags(self) -> None:
         parser = eval_runner.build_arg_parser()
         args = parser.parse_args([])
         self.assertEqual(args.timeout, 600)
         self.assertEqual(args.max_tokens, 0)
+        self.assertEqual(args.pids_limit, 256)
+        self.assertEqual(args.hook_timeout, 300)
+        self.assertIsNone(args.memory)
+        self.assertIsNone(args.cpus)
+
+
+class SecurityHelpersAndCommandsTests(unittest.TestCase):
+    def test_name_generators_and_agent_env_copy(self) -> None:
+        self.assertEqual(eval_runner.make_network_name("deadbeef"), "pi-eval-net-deadbeef")
+        self.assertEqual(eval_runner.make_proxy_name("deadbeef"), "pi-eval-proxy-deadbeef")
+        self.assertTrue(eval_runner.make_network_name().startswith("pi-eval-net-"))
+        self.assertTrue(eval_runner.make_proxy_name().startswith("pi-eval-proxy-"))
+
+        original = {"EVAL_API_KEY": "real-secret", "OTHER": "value"}
+        agent_env = eval_runner.make_agent_env(original)
+        self.assertEqual(agent_env["EVAL_API_KEY"], eval_runner.DUMMY_API_KEY)
+        self.assertEqual(agent_env["OTHER"], "value")
+        self.assertEqual(original["EVAL_API_KEY"], "real-secret")
+
+    def test_parse_upstream_url_and_is_ip_address(self) -> None:
+        u1 = eval_runner.parse_upstream_url("https://api.example.com/v1/")
+        self.assertEqual(u1.scheme, "https")
+        self.assertEqual(u1.hostname, "api.example.com")
+        self.assertEqual(u1.base_path, "/v1")
+        self.assertEqual(u1.proxy_base_url, "http://eval-proxy:8080/v1")
+
+        u2 = eval_runner.parse_upstream_url("http://127.0.0.1:9000")
+        self.assertEqual(u2.base_path, "")
+        self.assertEqual(u2.port, 9000)
+        self.assertEqual(u2.proxy_base_url, "http://eval-proxy:8080")
+
+        u3 = eval_runner.parse_upstream_url("http://[::1]:9000/custom/v1")
+        self.assertEqual(u3.base_path, "/custom/v1")
+        self.assertTrue(eval_runner.is_ip_address(u3.hostname))
+        self.assertTrue(eval_runner.is_ip_address("172.17.0.5"))
+        self.assertTrue(eval_runner.is_ip_address("[::1]"))
+        self.assertFalse(eval_runner.is_ip_address("api.example.com"))
+
+        for bad in (
+            "",
+            "ftp://api.example.com/v1",
+            "https:///v1",
+            "https://user:pass@api.example.com/v1",
+            "https://@api.example.com/v1",
+            "https://api.example.com/v1?x=1",
+            "https://api.example.com/v1?",
+            "https://api.example.com/v1#frag",
+            "https://api.example.com/v1#",
+            "https://api.example.com/v1/../v2",
+            "https://api.example.com:notaport/v1",
+            "https://api.example.com\\v1",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(eval_runner.ConfigError):
+                    eval_runner.parse_upstream_url(bad)
+
+    def test_hardening_flag_validators(self) -> None:
+        self.assertEqual(eval_runner.validate_pids_limit(0), 0)
+        self.assertEqual(eval_runner.validate_pids_limit(256), 256)
+        with self.assertRaises(eval_runner.ConfigError):
+            eval_runner.validate_pids_limit(-1)
+
+        self.assertIsNone(eval_runner.validate_memory_limit(None))
+        self.assertEqual(eval_runner.validate_memory_limit("2g"), "2g")
+        for bad_mem in ("", "   ", "2 g"):
+            with self.subTest(bad_mem=bad_mem):
+                with self.assertRaises(eval_runner.ConfigError):
+                    eval_runner.validate_memory_limit(bad_mem)
+
+        self.assertIsNone(eval_runner.validate_cpus_limit(None))
+        self.assertEqual(eval_runner.validate_cpus_limit("1.5"), "1.5")
+        for bad_cpu in ("", "0", "-1", "nan", "inf", "-inf", "two"):
+            with self.subTest(bad_cpu=bad_cpu):
+                with self.assertRaises(eval_runner.ConfigError):
+                    eval_runner.validate_cpus_limit(bad_cpu)
+
+        self.assertEqual(eval_runner.validate_hook_timeout(0), 0)
+        self.assertEqual(eval_runner.validate_hook_timeout(300), 300)
+        with self.assertRaises(eval_runner.ConfigError):
+            eval_runner.validate_hook_timeout(-1)
+
+        self.assertIsNone(eval_runner.parse_optional_idle_timeout_sec(None))
+        self.assertIsNone(eval_runner.parse_optional_idle_timeout_sec(""))
+        self.assertEqual(eval_runner.parse_optional_idle_timeout_sec("1.5"), "1.5")
+        for bad_idle in ("0", "-2", "nan", "inf", "abc"):
+            with self.subTest(bad_idle=bad_idle):
+                with self.assertRaises(eval_runner.ConfigError):
+                    eval_runner.parse_optional_idle_timeout_sec(bad_idle)
+
+    def test_network_proxy_and_hardened_command_builders(self) -> None:
+        self.assertEqual(
+            eval_runner.build_network_create_command("pi-eval-net-1"),
+            ["docker", "network", "create", "--internal", "pi-eval-net-1"],
+        )
+        self.assertEqual(
+            eval_runner.build_network_connect_command("bridge", "pi-eval-proxy-1"),
+            ["docker", "network", "connect", "bridge", "pi-eval-proxy-1"],
+        )
+        self.assertEqual(
+            eval_runner.build_network_rm_command("pi-eval-net-1"),
+            ["docker", "network", "rm", "pi-eval-net-1"],
+        )
+
+        proxy_cmd = eval_runner.build_proxy_command(
+            "pi-eval-proxy-1",
+            "pi-eval-net-1",
+            "pi-eval-runner",
+            upstream_url="https://api.example.com/v1",
+            idle_timeout_sec="60",
+        )
+        self.assertIn("-d", proxy_cmd)
+        self.assertNotIn("--rm", proxy_cmd)
+        self.assertNotIn("-p", proxy_cmd)
+        self.assertIn("--cap-drop=ALL", proxy_cmd)
+        self.assertIn("--security-opt=no-new-privileges", proxy_cmd)
+        self.assertIn("--read-only", proxy_cmd)
+        self.assertIn("--tmpfs", proxy_cmd)
+        self.assertEqual(proxy_cmd[proxy_cmd.index("--pids-limit") + 1], "64")
+        self.assertEqual(proxy_cmd[proxy_cmd.index("--network-alias") + 1], "eval-proxy")
+        self.assertIn("EVAL_API_KEY", proxy_cmd)
+        self.assertIn("EVAL_UPSTREAM_URL=https://api.example.com/v1", proxy_cmd)
+        self.assertIn("EVAL_PROXY_IDLE_TIMEOUT_SEC=60", proxy_cmd)
+
+        cap_cmd = eval_runner.build_proxy_command(
+            "pi-eval-proxy-c",
+            "pi-eval-net-c",
+            "pi-eval-runner",
+            mode="capture",
+            base_path="",
+            capture_dir=Path("cap"),
+            resolve=False,
+        )
+        self.assertIn("EVAL_PROXY_MODE=capture", cap_cmd)
+        self.assertIn("EVAL_PROXY_BASE_PATH=/", cap_cmd)
+        self.assertNotIn("EVAL_API_KEY", cap_cmd)
+
+        hook_cmd = eval_runner.build_hook_command(
+            "pi-eval-hook-1", Path("s"), Path("a"), "img", pids_limit=0, resolve=False
+        )
+        self.assertIn("--cap-drop=ALL", hook_cmd)
+        self.assertIn("--security-opt=no-new-privileges", hook_cmd)
+        self.assertNotIn("--pids-limit", hook_cmd)
+        self.assertNotIn("EVAL_API_KEY", hook_cmd)
+
+        agent_cmd = eval_runner.build_agent_command(
+            "pi-eval-agent-1",
+            Path("w"),
+            Path("s"),
+            Path("a"),
+            "img",
+            "m",
+            "hi",
+            network_name="pi-eval-net-1",
+            pids_limit=512,
+            memory="2g",
+            cpus="1.5",
+            resolve=False,
+        )
+        self.assertEqual(agent_cmd[agent_cmd.index("--network") + 1], "pi-eval-net-1")
+        self.assertEqual(agent_cmd[agent_cmd.index("--pids-limit") + 1], "512")
+        self.assertEqual(agent_cmd[agent_cmd.index("--memory") + 1], "2g")
+        self.assertEqual(agent_cmd[agent_cmd.index("--memory-swap") + 1], "2g")
+        self.assertEqual(agent_cmd[agent_cmd.index("--cpus") + 1], "1.5")
+
+        grade_cmd = eval_runner.build_grade_command(
+            "pi-eval-grade-1",
+            Path("g"),
+            "img",
+            pids_limit=256,
+            memory="1g",
+            cpus="2",
+            resolve=False,
+        )
+        self.assertEqual(grade_cmd[grade_cmd.index("--network") + 1], "none")
+        self.assertIn("--read-only", grade_cmd)
+        self.assertIn("--tmpfs", grade_cmd)
+        self.assertEqual(grade_cmd[grade_cmd.index("--memory") + 1], "1g")
+        self.assertEqual(grade_cmd[grade_cmd.index("--memory-swap") + 1], "1g")
+        self.assertEqual(grade_cmd[grade_cmd.index("--cpus") + 1], "2")
+
+        self.assertEqual(
+            eval_runner.parse_proxy_ready_line("boot\nREADY 172.20.0.2:8080\n"),
+            "172.20.0.2:8080",
+        )
+        self.assertIsNone(eval_runner.parse_proxy_ready_line("still starting"))
+
+
+class DiffMetricsTests(unittest.TestCase):
+    def test_compute_diff_metrics_covers_edits_add_delete_binary_ignored_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pristine = root / "repo"
+            workspace = root / "workspace"
+            (pristine / "tests").mkdir(parents=True)
+            (workspace / "tests").mkdir(parents=True)
+
+            # Unchanged file
+            (pristine / "same.py").write_text("x = 1\n", encoding="utf-8")
+            (workspace / "same.py").write_text("x = 1\n", encoding="utf-8")
+
+            # Modified file: 1 deleted, 2 added
+            (pristine / "app.py").write_text("a\nb\nc\n", encoding="utf-8")
+            (workspace / "app.py").write_text("a\nx\ny\nc\n", encoding="utf-8")
+
+            # Added file: 2 added
+            (workspace / "new.py").write_text("one\ntwo\n", encoding="utf-8")
+
+            # Deleted file: 3 deleted
+            (pristine / "old.py").write_text("d1\nd2\nd3\n", encoding="utf-8")
+
+            # Binary file changed: +1 file_changed, 0 line counts
+            (pristine / "blob.bin").write_bytes(b"\x00\x01")
+            (workspace / "blob.bin").write_bytes(b"\x00\x02\x03")
+
+            # Ignored cache/vcs artifacts in workspace
+            (workspace / "__pycache__").mkdir()
+            (workspace / "__pycache__" / "app.cpython-314.pyc").write_bytes(b"pyc")
+            (workspace / ".pytest_cache").mkdir()
+            (workspace / ".pytest_cache" / "v").write_text("cache", encoding="utf-8")
+            (workspace / ".git").mkdir()
+            (workspace / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (workspace / "stray.pyc").write_bytes(b"pyc")
+
+            # tests_helper.py alone does not set tests_touched
+            (workspace / "tests_helper.py").write_text("h\n", encoding="utf-8")
+            diff_no_tests = eval_runner.compute_diff_metrics(pristine, workspace)
+            self.assertEqual(diff_no_tests.lines_added, 5)
+            self.assertEqual(diff_no_tests.lines_deleted, 4)
+            self.assertEqual(diff_no_tests.files_changed, 5)
+            self.assertFalse(diff_no_tests.tests_touched)
+
+            # Modifying a file under tests/ sets tests_touched=True
+            (pristine / "tests" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+            (workspace / "tests" / "test_app.py").write_text("assert 1 == 1\n", encoding="utf-8")
+            diff_with_tests = eval_runner.compute_diff_metrics(pristine, workspace)
+            self.assertEqual(diff_with_tests.lines_added, 6)
+            self.assertEqual(diff_with_tests.lines_deleted, 5)
+            self.assertEqual(diff_with_tests.files_changed, 6)
+            self.assertTrue(diff_with_tests.tests_touched)
+
+    def test_compute_diff_metrics_identical_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pristine = root / "repo"
+            workspace = root / "workspace"
+            pristine.mkdir()
+            workspace.mkdir()
+            (pristine / "a.txt").write_text("hello\n", encoding="utf-8")
+            (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+            diff_zero = eval_runner.compute_diff_metrics(pristine, workspace)
+            self.assertEqual(diff_zero, eval_runner.DiffMetrics(0, 0, 0, False))
+
+            target = root / "outside.txt"
+            target.write_text("secret\nline2\n", encoding="utf-8")
+            try:
+                os.symlink(target, workspace / "escape_link")
+            except OSError as exc:
+                self.skipTest(f"symlinks not supported on this host: {exc}")
+            diff_link = eval_runner.compute_diff_metrics(pristine, workspace)
+            self.assertEqual(diff_link, eval_runner.DiffMetrics(0, 0, 1, False))
 
 
 if __name__ == "__main__":

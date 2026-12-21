@@ -4,6 +4,23 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- **Internal-network reverse proxy (`docker/eval-proxy.mjs`)**: Node built-in HTTP/HTTPS proxy copied into `/usr/local/bin/eval-proxy.mjs` with zero external dependencies. It binds strictly to its internal-network IPv4 address, allows only exact inference routes (`POST <base>/chat/completions`, `POST <base>/responses`, `POST <base>/messages`, `GET <base>/models`), strips hop-by-hop, `Connection`-listed, and credential headers in both directions, injects the real `Authorization: Bearer` header upstream, streams responses unbuffered with configurable idle timeout (`EVAL_PROXY_IDLE_TIMEOUT_SEC`, default `120` s), destroys sockets on `CONNECT`, `Upgrade`, and mid-stream failures, and logs sanitized, body-free, key-free access lines.
+- **Capture mode for `--report-setups`**: `EVAL_PROXY_MODE=capture` replaces the host-bound `RequestCaptureServer` and removes `--network host` on Linux. Bodies over 8 MB return HTTP `413`, invalid JSON returns HTTP `400`, and only sanitized system messages and tool schemas are written atomically to `/capture/request.json`.
+- **Proxy DNS pre-check**: After attaching the proxy container to `bridge`, the runner verifies hostname resolution with `node:dns` and exits `2` with cleanup when lookup fails. Literal IP upstreams skip the lookup.
+- **Hardening flags and hook timeout**: Added `--pids-limit` (default `256`, `64` on proxy), optional `--memory` (with equal `--memory-swap`), optional `--cpus`, and `--hook-timeout` (default `300`, `0` to disable). Applied `--cap-drop=ALL` and `--security-opt=no-new-privileges` to agent, grading, hook, proxy, and preflight containers, and `--read-only` with a `/tmp` tmpfs to grading and proxy containers.
+- **Symlink escape guard in `docker/eval-agent.sh`**: Rejects any symlink whose `realpath -m` target is neither `/pi-setup` nor under `/pi-setup/`, blocking sibling prefix tricks such as `/pi-setup-evil`.
+- **Appended CSV diff metrics (20 columns)**: Added `lines_added`, `lines_deleted`, `files_changed`, and `tests_touched` after `compactions`, computed with the Python standard library before grading and left empty for `timeout`, `budget`, `invalid`, and `error` rows. The reader accepts 8-, 11-, 13-, 15-, 16-, and 20-column files.
+- **Workflow inputs and CI proofs**: Added `pids_limit`, `memory`, `cpus`, and `hook_timeout` inputs to `.github/workflows/e2e.yml`, added `node --check /usr/local/bin/eval-proxy.mjs` to the `docker` job of `.github/workflows/ci.yml`, and added Docker integration tests proving no egress, DNS behaviour, proxy refusals, header stripping, key injection, chunked requests, SSE streaming, error pass-through, capture bounds, and hardening compatibility.
+
+### Changed
+
+- **Key isolation for agent and preflight containers**: `EVAL_API_KEY` inside agent and preflight containers is now the dummy value `eval-proxy-dummy`, while `models.json` points at `http://eval-proxy:8080<base_path>`. The real key reaches only the proxy container via `-e EVAL_API_KEY`.
+- **Dry-run output**: `--dry-run` now prints the redacted internal network creation, proxy startup, `bridge` connect, teardown, and hardened container commands.
+
 ## [0.2.0] - Unreleased
 
 ### Added

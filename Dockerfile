@@ -20,7 +20,8 @@ RUN npm install -g --ignore-scripts "${PI_PACKAGE}@${PI_VERSION}" \
   && npm cache clean --force
 
 COPY docker/eval-agent.sh /usr/local/bin/eval-agent
-RUN chmod 0755 /usr/local/bin/eval-agent
+COPY docker/eval-proxy.mjs /usr/local/bin/eval-proxy.mjs
+RUN chmod 0755 /usr/local/bin/eval-agent /usr/local/bin/eval-proxy.mjs
 
 WORKDIR /workspace
 CMD ["pi"]

@@ -30,9 +30,20 @@ args = sys.argv[1:]
 log_path = os.environ.get("FAKE_DOCKER_LOG")
 if log_path:
     with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"args": args, "has_key": "EVAL_API_KEY" in os.environ}) + "\n")
+        fh.write(
+            json.dumps(
+                {
+                    "args": args,
+                    "has_key": "EVAL_API_KEY" in os.environ,
+                    "eval_api_key": os.environ.get("EVAL_API_KEY"),
+                }
+            )
+            + "\n"
+        )
 
 mode = os.environ.get("FAKE_DOCKER_MODE", "normal")
+state_dir = Path(os.environ.get("FAKE_DOCKER_PID_DIR", "."))
+state_dir.mkdir(parents=True, exist_ok=True)
 
 if not args:
     sys.exit(1)
@@ -46,6 +57,45 @@ if sub == "info":
 
 if sub == "image" and len(args) >= 2 and args[1] == "inspect":
     if mode == "no_image":
+        sys.exit(1)
+    sys.exit(0)
+
+if sub == "network":
+    if len(args) >= 2 and args[1] == "create":
+        sys.exit(0)
+    if len(args) >= 2 and args[1] == "connect":
+        if mode == "proxy_connect_fail":
+            sys.stderr.write("bridge connect failed\n")
+            sys.exit(1)
+        sys.exit(0)
+    if len(args) >= 2 and args[1] == "rm":
+        sys.exit(0)
+    sys.exit(1)
+
+if sub == "logs" and len(args) >= 2:
+    cname = args[1]
+    log_file = state_dir / f"{cname}.proxy.log"
+    if log_file.exists():
+        sys.stderr.write(log_file.read_text(encoding="utf-8"))
+    sys.exit(0)
+
+if sub == "inspect" and "-f" in args:
+    cname = args[-1]
+    running_file = state_dir / f"{cname}.running"
+    if running_file.exists():
+        print("true")
+    else:
+        print("false")
+    sys.exit(0)
+
+if sub == "rm":
+    cname = args[-1]
+    (state_dir / f"{cname}.running").unlink(missing_ok=True)
+    sys.exit(0)
+
+if sub == "exec":
+    if mode == "proxy_dns_fail":
+        sys.stderr.write("ENOTFOUND\n")
         sys.exit(1)
     sys.exit(0)
 
@@ -68,11 +118,34 @@ if sub == "kill":
 
 if sub == "run":
     pid_dir = os.environ.get("FAKE_DOCKER_PID_DIR")
-    if pid_dir and "--name" in args:
+    cname = ""
+    if "--name" in args:
         name_idx = args.index("--name") + 1
         if name_idx < len(args):
             cname = args[name_idx]
-            (Path(pid_dir) / f"{cname}.pid").write_text(str(os.getpid()), encoding="utf-8")
+            if pid_dir:
+                (Path(pid_dir) / f"{cname}.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    if "-d" in args and "/usr/local/bin/eval-proxy.mjs" in args:
+        if "EVAL_PROXY_MODE=capture" in args:
+            cap_mount = next((a for a in args if "target=/capture" in a), "")
+            cap_src = cap_mount.split("src=", 1)[1].split(",", 1)[0]
+            (state_dir / "capture_dir.txt").write_text(cap_src, encoding="utf-8")
+        if mode == "proxy_not_ready":
+            (state_dir / f"{cname}.proxy.log").write_text("boot failure\n", encoding="utf-8")
+            sys.exit(0)
+        count_file = state_dir / f"{cname}.starts"
+        starts = int(count_file.read_text(encoding="utf-8")) if count_file.exists() else 0
+        starts += 1
+        count_file.write_text(str(starts), encoding="utf-8")
+        (state_dir / f"{cname}.running").write_text("true", encoding="utf-8")
+        (state_dir / f"{cname}.proxy.log").write_text(
+            "READY 172.20.0.2:8080\n2026-12-21T00:00:00.000Z POST /v1/chat/completions 200 10ms 50B\n",
+            encoding="utf-8",
+        )
+        print("fake-proxy-container-id")
+        sys.exit(0)
+
     if "--version" in args:
         print("1.10.0")
         sys.exit(0)
@@ -95,6 +168,9 @@ if sub == "run":
                 if item == "-e" and idx + 1 < len(args) and args[idx + 1] == "EVAL_API_KEY":
                     sys.stderr.write("HOOK RECEIVED EVAL_API_KEY\n")
                     sys.exit(9)
+        if mode == "hook_timeout":
+            time.sleep(30)
+            sys.exit(0)
         if mode == "hook_fail":
             sys.stderr.write("hook failed\n")
             sys.exit(2)
@@ -119,6 +195,21 @@ if sub == "run":
         sys.exit(1)
 
     if "/usr/local/bin/eval-agent" in args:
+        if cname.startswith("pi-eval-report-"):
+            cap_txt = state_dir / "capture_dir.txt"
+            if cap_txt.exists():
+                cap_dir = Path(cap_txt.read_text(encoding="utf-8"))
+                (cap_dir / "request.json").write_text(
+                    json.dumps(
+                        {
+                            "messages": [{"role": "system", "content": "sys prompt"}],
+                            "tools": [{"type": "function", "function": {"name": "read"}}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            time.sleep(2)
+            sys.exit(0)
         secret = os.environ.get("EVAL_API_KEY", "")
         ws_mount = next((a for a in args if "target=/workspace" in a), "")
         ws_src = Path(ws_mount.split("src=", 1)[1].split(",", 1)[0])
@@ -292,6 +383,15 @@ class RunnerSubprocessTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("Planned runs: 4 total (0 already completed, 4 to run)", proc.stdout)
+            self.assertIn("network:", proc.stdout)
+            self.assertIn("proxy:", proc.stdout)
+            self.assertIn("connect:", proc.stdout)
+            self.assertIn("teardown:", proc.stdout)
+            self.assertIn("--cap-drop=ALL", proc.stdout)
+            self.assertIn("--security-opt=no-new-privileges", proc.stdout)
+            self.assertIn("--pids-limit 256", proc.stdout)
+            self.assertIn("--read-only", proc.stdout)
+            self.assertIn("--tmpfs", proc.stdout)
             self.assertIn("hook:", proc.stdout)
             self.assertIn("agent:", proc.stdout)
             self.assertIn("grade:", proc.stdout)
@@ -347,9 +447,26 @@ class RunnerSubprocessTests(unittest.TestCase):
             csv_text = (root / "results.csv").read_text(encoding="utf-8")
             self.assertNotIn(secret, csv_text)
             self.assertIn("stock-pi,sample_bugfix,1,true,", csv_text)
-            self.assertIn(",passed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0", csv_text)
+            self.assertIn(
+                ",passed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0,0,1,1,1,false",
+                csv_text,
+            )
             self.assertIn("custom,sample_bugfix,1,false,", csv_text)
             self.assertIn(",error,", csv_text)
+            self.assertIn(",error,0,0,0,0.0000000000,0.0000000000,deepseek-v4.1-flash,1.10.0,0,,,,", csv_text)
+
+            call_records = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            proxy_records = [r for r in call_records if "/usr/local/bin/eval-proxy.mjs" in r["args"]]
+            agent_records = [r for r in call_records if "/usr/local/bin/eval-agent" in r["args"]]
+            preflight_records = [r for r in call_records if "--list-models" in r["args"]]
+            self.assertEqual(len(proxy_records), 1)
+            self.assertEqual(proxy_records[0]["eval_api_key"], secret)
+            self.assertTrue(all(r["eval_api_key"] == eval_runner.DUMMY_API_KEY for r in agent_records))
+            self.assertTrue(all(r["eval_api_key"] == eval_runner.DUMMY_API_KEY for r in preflight_records))
+            self.assertTrue(any(r["args"][:2] == ["rm", "-f"] for r in call_records))
+            self.assertTrue(any(r["args"][:2] == ["network", "rm"] for r in call_records))
+            proxy_log = (root / "logs" / "proxy.log").read_text(encoding="utf-8")
+            self.assertIn("READY 172.20.0.2:8080", proxy_log)
 
             for log_file in (root / "logs").rglob("*.log"):
                 self.assertNotIn(secret, log_file.read_text(encoding="utf-8"))
@@ -367,6 +484,9 @@ class RunnerSubprocessTests(unittest.TestCase):
             agent_calls = [c for c in calls if "/usr/local/bin/eval-agent" in c]
             self.assertEqual(len(agent_calls), 1)
             self.assertIn("custom", " ".join(agent_calls[0]))
+            csv_after = (root / "results.csv").read_text(encoding="utf-8").splitlines()
+            # custom finished normally without changing app.py: diff metrics filled with 0,0,0,false
+            self.assertTrue(csv_after[-1].endswith(",failed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0,0,0,0,0,false"))
 
     def test_agent_timeout_kills_container_keeps_partial_log_and_skips_grading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,6 +521,7 @@ class RunnerSubprocessTests(unittest.TestCase):
             csv_text = (root / "results.csv").read_text(encoding="utf-8")
             self.assertIn("stock-pi,sample_bugfix,1,false,", csv_text)
             self.assertIn(",timeout,", csv_text)
+            self.assertTrue(csv_text.splitlines()[-1].endswith(",,,,"))
 
             partial_log = (root / "logs" / "stock-pi" / "sample_bugfix_pass1.log").read_text(encoding="utf-8")
             self.assertIn("message_update", partial_log)
@@ -458,7 +579,12 @@ class RunnerSubprocessTests(unittest.TestCase):
                 with (
                     mock.patch.dict(os.environ, {"EVAL_API_KEY": "dummy-key"}),
                     mock.patch("eval_runner.run_preflight"),
+                    mock.patch("eval_runner.ProxySession.start"),
+                    mock.patch("eval_runner.ProxySession.ensure_alive"),
+                    mock.patch("eval_runner.ProxySession.stop"),
                     mock.patch("eval_runner.docker_kill_container") as mock_kill,
+                    mock.patch("eval_runner.docker_rm_container") as mock_rm,
+                    mock.patch("eval_runner.docker_rm_network") as mock_net_rm,
                     mock.patch("eval_runner._run_container_streaming", side_effect=KeyboardInterrupt()),
                 ):
                     code = eval_runner.main(
@@ -475,13 +601,17 @@ class RunnerSubprocessTests(unittest.TestCase):
                     )
                     self.assertEqual(code, 130)
                     self.assertFalse(results_csv.exists())
-                    # Also verify tracker cleanup kills an active container when interrupted mid-wait
+                    # Also verify tracker cleanup kills active container, removes proxy and network
                     tracker = eval_runner.ActiveContainerTracker()
                     fake_proc = mock.MagicMock()
                     fake_proc.poll.return_value = None
                     tracker.set("pi-eval-active-123", fake_proc)
+                    tracker.set_proxy("pi-eval-proxy-123")
+                    tracker.set_network("pi-eval-net-123")
                     tracker.cleanup()
                     mock_kill.assert_called_with("pi-eval-active-123")
+                    mock_rm.assert_called_with("pi-eval-proxy-123")
+                    mock_net_rm.assert_called_with("pi-eval-net-123")
                     fake_proc.kill.assert_called_once()
             finally:
                 os.chdir(orig_cwd)
@@ -592,7 +722,7 @@ class RunnerSubprocessTests(unittest.TestCase):
 
             staged_checks: dict[str, bool] = {}
 
-            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False):
+            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False, **kwargs):
                 if "/usr/local/bin/eval-agent" in cmd:
                     ws_mount = next(a for a in cmd if "target=/workspace" in a)
                     ws_src = Path(ws_mount.split("src=", 1)[1].split(",", 1)[0])
@@ -649,7 +779,7 @@ class RunnerSubprocessTests(unittest.TestCase):
                     raise shutil.Error("simulated staging copy error")
                 return real_copytree(src, dst, *args, **kwargs)
 
-            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False):
+            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False, **kwargs):
                 lines = [
                     json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "usage": {"input": 5, "output": 3, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 8}}}) + "\n",
                     json.dumps({"type": "agent_settled", "aborted": False}) + "\n",
@@ -719,7 +849,7 @@ class RunnerSubprocessTests(unittest.TestCase):
             (task_dir / "requirements.json").write_text('{"min_compactions": 1}\n', encoding="utf-8")
             logs_dir = root / "logs"
 
-            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False):
+            def fake_stream(cmd, cname, stdout_log, stderr_log, timeout_sec, secret, tracker, collect_stdout=False, **kwargs):
                 if "/grade/test_hidden.sh" in cmd:
                     raise AssertionError("invalid run must not be graded")
                 lines = [
@@ -751,6 +881,8 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertEqual(row.status, "invalid")
             self.assertFalse(row.passed)
             self.assertEqual(row.compactions, 0)
+            self.assertIsNone(row.lines_added)
+            self.assertIsNone(row.tests_touched)
 
     def test_budget_kill_records_usage_seen_up_to_kill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -842,6 +974,8 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertEqual(row.output_tokens, 80)
             self.assertEqual(row.cache_read_tokens, 300)
             self.assertEqual(row.cache_write_tokens, 40)
+            self.assertIsNone(row.lines_added)
+            self.assertIsNone(row.tests_touched)
 
     def test_report_setups_without_docker_exits_two_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -861,6 +995,192 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             self.assertIn("Configuration error:", proc.stderr)
             self.assertNotIn("Traceback", proc.stderr)
+
+    def test_invalid_hardening_and_upstream_flags_exit_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            for extra in (
+                ["--pids-limit", "-1"],
+                ["--memory", ""],
+                ["--cpus", "0"],
+                ["--cpus", "nan"],
+                ["--cpus", "inf"],
+                ["--hook-timeout", "-1"],
+            ):
+                with self.subTest(extra=extra):
+                    proc = self._run_cli(
+                        ["--dry-run", *extra, "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                        root,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+
+            proc_url = self._run_cli(
+                ["--dry-run", "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                root,
+                env_overrides={"EVAL_BASE_URL": "https://user:pass@api.example.com/v1?x=1"},
+            )
+            self.assertEqual(proc_url.returncode, 2)
+
+    def test_proxy_dns_failure_exits_two_and_cleans_up_and_ip_skips_dns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            docker_log = root / "docker_calls.jsonl"
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+
+            proc_fail = self._run_cli(
+                ["--passes", "1", "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                root,
+                env_overrides={
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "EVAL_API_KEY": "dummy-secret",
+                    "EVAL_BASE_URL": "https://unresolvable.invalid/v1",
+                    "FAKE_DOCKER_MODE": "proxy_dns_fail",
+                    "FAKE_DOCKER_LOG": str(docker_log),
+                },
+            )
+            self.assertEqual(proc_fail.returncode, 2, proc_fail.stdout + proc_fail.stderr)
+            self.assertIn("cannot resolve upstream hostname", proc_fail.stderr)
+            calls = [json.loads(line)["args"] for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c[0] == "exec" for c in calls))
+            self.assertTrue(any(c[:2] == ["rm", "-f"] for c in calls))
+            self.assertTrue(any(c[:2] == ["network", "rm"] for c in calls))
+
+            # Literal IP skips DNS exec check and succeeds.
+            docker_log.unlink()
+            proc_ip = self._run_cli(
+                ["--passes", "1", "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                root,
+                env_overrides={
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "EVAL_API_KEY": "dummy-secret",
+                    "EVAL_BASE_URL": "http://127.0.0.1:9000/v1",
+                    "FAKE_DOCKER_MODE": "proxy_dns_fail",
+                    "FAKE_DOCKER_LOG": str(docker_log),
+                },
+            )
+            self.assertEqual(proc_ip.returncode, 0, proc_ip.stdout + proc_ip.stderr)
+            ip_calls = [json.loads(line)["args"] for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(c[0] == "exec" for c in ip_calls))
+
+    def test_hook_timeout_kills_hook_and_records_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            docker_log = root / "docker_calls.jsonl"
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "stock-pi")
+
+            proc = self._run_cli(
+                [
+                    "--passes",
+                    "1",
+                    "--hook-timeout",
+                    "1",
+                    "--setups-dir",
+                    str(setups_dir),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                ],
+                root,
+                env_overrides={
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "EVAL_API_KEY": "dummy-secret",
+                    "FAKE_DOCKER_MODE": "hook_timeout",
+                    "FAKE_DOCKER_LOG": str(docker_log),
+                },
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            csv_text = (root / "results.csv").read_text(encoding="utf-8")
+            self.assertIn(",error,", csv_text)
+            self.assertTrue(csv_text.splitlines()[-1].endswith(",,,,"))
+            calls = [json.loads(line)["args"] for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c[0] == "kill" and "hook" in c[1] for c in calls))
+
+    def test_report_setups_uses_internal_capture_proxy_and_no_host_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            docker_log = root / "docker_calls.jsonl"
+            setups_dir, _ = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+
+            proc = self._run_cli(
+                ["--report-setups", "--setups-dir", str(setups_dir)],
+                root,
+                env_overrides={
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "FAKE_DOCKER_LOG": str(docker_log),
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("stock-pi", proc.stdout)
+            calls = [json.loads(line)["args"] for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c[:3] == ["network", "create", "--internal"] for c in calls))
+            self.assertFalse(any(c[:2] == ["network", "connect"] for c in calls))
+            self.assertTrue(any("EVAL_PROXY_MODE=capture" in c for c in calls))
+            self.assertFalse(any("--network" in c and "host" in c for c in calls))
+            self.assertTrue(any(c[:2] == ["rm", "-f"] for c in calls))
+            self.assertTrue(any(c[:2] == ["network", "rm"] for c in calls))
+
+    def test_preflight_keeps_filter_and_proxy_liveness_recreates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            docker_log = root / "docker_calls.jsonl"
+            pid_dir = root / ".fake_docker_pids"
+            pid_dir.mkdir()
+            tracker = eval_runner.ActiveContainerTracker()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "FAKE_DOCKER_LOG": str(docker_log),
+                    "FAKE_DOCKER_PID_DIR": str(pid_dir),
+                },
+            ):
+                eval_runner.run_preflight(
+                    image="pi-eval-runner",
+                    base_url="http://127.0.0.1:9000/v1",
+                    model_id="deepseek-v4.1-flash",
+                    template_path=None,
+                    api_key="real-secret",
+                    tracker=tracker,
+                )
+                upstream = eval_runner.parse_upstream_url("http://127.0.0.1:9000/v1")
+                session = eval_runner.ProxySession(
+                    image="pi-eval-runner",
+                    tracker=tracker,
+                    mode="proxy",
+                    upstream=upstream,
+                    api_key="real-secret",
+                )
+                session.start()
+                (pid_dir / f"{session.proxy_name}.running").unlink()
+                session.ensure_alive()
+                starts = (pid_dir / f"{session.proxy_name}.starts").read_text(encoding="utf-8")
+                self.assertEqual(starts, "2")
+                session.stop(save_logs=False)
+
+            records = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+            ps_calls = [r["args"] for r in records if r["args"][0] == "ps"]
+            self.assertIn("name=pi-eval-", ps_calls[0])
+            pf_calls = [r for r in records if "--list-models" in r["args"]]
+            self.assertIn("--network", pf_calls[0]["args"])
+            self.assertIn("none", pf_calls[0]["args"])
+            self.assertIn("--cap-drop=ALL", pf_calls[0]["args"])
+            self.assertIn("--security-opt=no-new-privileges", pf_calls[0]["args"])
+            self.assertEqual(pf_calls[0]["eval_api_key"], eval_runner.DUMMY_API_KEY)
 
 
 if __name__ == "__main__":

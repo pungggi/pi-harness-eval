@@ -77,6 +77,8 @@ jobs:
           shellcheck "${sh_files[@]}"
       - name: Build runner image
         run: docker build -t pi-eval-runner .
+      - name: Syntax check proxy script
+        run: docker run --rm pi-eval-runner node --check /usr/local/bin/eval-proxy.mjs
       - name: Verify pi CLI flags and version (DoD 1)
         run: |
           help_out="$(docker run --rm pi-eval-runner pi --help)"
