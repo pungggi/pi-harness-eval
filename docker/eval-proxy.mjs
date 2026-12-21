@@ -231,6 +231,16 @@ function writeCaptureAtomically(parsed) {
     messages: systemMsgs,
     tools: Array.isArray(parsed.tools) ? parsed.tools : [],
   };
+  if (
+    parsed.thinking &&
+    typeof parsed.thinking === "object" &&
+    !Array.isArray(parsed.thinking)
+  ) {
+    sanitized.thinking = parsed.thinking;
+  }
+  if (typeof parsed.reasoning_effort === "string") {
+    sanitized.reasoning_effort = parsed.reasoning_effort;
+  }
   const tmpName = `.request.json.${process.pid}.${Date.now()}.tmp`;
   const tmpPath = path.join(CAPTURE_DIR, tmpName);
   const dstPath = path.join(CAPTURE_DIR, "request.json");
