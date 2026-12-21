@@ -376,3 +376,58 @@ Additions found during implementation are merged into this list.
   status `200`; the three event logs contain no retry and no error stop;
   `results.csv` has two `passed` rows and one `timeout` row. The earlier gate
   text demanded `passed` or `failed` for every row.
+
+## D31: Diagnostic grading on timeout (`correct_at_timeout`)
+
+- **What**: a run that hits `--timeout` is graded once on its final workspace
+  inside the separate no-network grading container, writing the 21st CSV column
+  `correct_at_timeout` as `true` (exit `0`), `false` (exit `1`), or empty (any
+  other exit code, grade timeout, or staging error, with an `[eval_runner]`
+  note appended to `grade.log`). Status stays `timeout`, `passed` stays
+  `false`, diff columns stay empty, `duration_sec` stays the agent time, and
+  resume skips the row. Per-task summary lines append
+  `; time-limited <t>, of which correct <c>` (with `(<setup>)` for multiple
+  completed setups) when a task and setup have timeout rows. Supersedes D3's
+  no-grading clause in `docs/PLAN.md` section 4.
+- **Why**: maintainer decision for `v1.3` (`docs/PLAN-v1.3.md` section 4.1).
+  Calibration runs hit the 600 s limit frequently, and recording only `timeout`
+  hides whether the workspace was already correct when the kill arrived.
+- **Evidence**: `docs/DESIGN-v1.3.md` section 2; unit, fake-docker, and Docker
+  stub tests cover `true`, `false`, empty on exit `2`, grade timeout, and
+  staging error, and confirm `status` stays `timeout` and diff columns stay
+  empty.
+
+## D32: Estimated output tokens for cut replies (`tokens_estimated`)
+
+- **What**: when a `timeout` or `budget` run ends while an assistant reply is
+  still open with streamed `text_delta` or `thinking_delta` characters and
+  either no `usage` or `usage.output == 0`, the runner estimates output tokens
+  as `ceil(chars / 4)`, adds them to `output_tokens`, includes them in
+  `cost_output_usd`, and sets the 22nd CSV column `tokens_estimated` to `true`.
+  `text_end`, `thinking_end`, and `toolcall_delta` are ignored, and replies
+  with `usage.output > 0` are not estimated. All other rows record `false`.
+- **Why**: maintainer decision for `v1.3` (`docs/PLAN-v1.3.md` section 4.2).
+  In `pi` 1.10.0 `openai-completions` streaming, `usage.output` stays `0`
+  until the final usage chunk, so a kill mid-reply otherwise drops those output
+  tokens and list-price cost.
+- **Evidence**: `docs/DESIGN-v1.3.md` section 4; unit, fake-docker, and Docker
+  stub tests cover no-usage and `output == 0` cut replies, `timeout` and
+  `budget` cost inclusion, and `false` on normal, `error`, and
+  already-reported rows.
+
+## D33: Content-filter error detail
+
+- **What**: when an error run's final assistant message has
+  `stopReason == "error"` and either `rawStopReason` equals `"content_filter"`
+  or starts with `"content_filter."`, or (when `rawStopReason` is absent)
+  `errorMessage` equals `"Provider finish_reason: content_filter"` or starts
+  with `"Provider finish_reason: content_filter ("`, the runner appends
+  `[eval_runner] provider content filter` to the stderr log and prints
+  `-> error: provider content filter (...)` on the console line. Status stays
+  `error` (retried on resume), and no 23rd CSV column is added.
+- **Why**: maintainer decision for `v1.3` (`docs/PLAN-v1.3.md` section 4.3).
+  A bare `error` hides why the provider stopped the reply, while keeping the
+  CSV schema at 22 columns and retry behavior unchanged.
+- **Evidence**: `docs/DESIGN-v1.3.md` section 5; unit and fake-docker tests
+  cover exact, OpenRouter-suffixed, and fallback signals, primary-field
+  precedence, and non-leakage across retries.

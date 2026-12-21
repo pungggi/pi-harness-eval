@@ -9,7 +9,7 @@ Each evaluation executes strictly one container at a time (`concurrency = 1`) an
 - **Preflight**: Before the first run, the runner checks that Docker answers, the image exists, no other `pi-eval-*` container is running, and `pi --offline --list-models eval` inside the image lists `eval/<EVAL_MODEL>`.
 - **Proxy container**: Before the first run, the runner creates a Docker `--internal` network and starts the built-in reverse proxy on it. The proxy holds the real key and forwards only the inference routes to `EVAL_BASE_URL`, so it is the agent's single network exit.
 - **Agent container**: Each `(setup, task, pass_num)` tuple gets a fresh copy of `repo/` mounted read-write at `/workspace`, the setup directory mounted read-only at `/pi-setup`, and a fresh writable agent directory at `/pi-agent` containing the generated `models.json`. The launcher copies `/pi-setup` (excluding `models.json` and `hooks/`) into `/pi-agent` and runs `pi` non-interactively. The agent container sits only on the internal network and receives a dummy key, because its extensions and skills run code you may not fully trust.
-- **Grading container**: When the agent finishes without timeout or infrastructure error, the runner stages the agent's workspace next to the task's hidden `tests/` and `test_hidden.sh` in a read-only mount with `--network none`. Exit code `0` means `passed`, `1` means `failed`, and any other exit code means `error`.
+- **Grading container**: When the agent finishes normally, the runner computes diff metrics and stages the agent's workspace next to the task's hidden `tests/` and `test_hidden.sh` in a read-only mount with `--network none`. Exit code `0` means `passed`, `1` means `failed`, and any other exit code means `error`. A run that hits `--timeout` is also graded once the same way to fill the diagnostic `correct_at_timeout` column, while keeping status `timeout`, `passed=false`, and empty diff columns.
 - **Auto-resume**: Each finished row is appended immediately to `results.csv`, flushed, and synced with `os.fsync`. Re-running skips tuples whose status is `passed`, `failed`, `timeout`, `budget`, or `invalid`, while retrying `error` rows.
 
 ## Prerequisites
@@ -80,7 +80,7 @@ python3 eval_runner.py --summary-only
 
 ## CSV columns
 
-The runner writes a 20-column CSV header once and appends one row per finished run (the reader also accepts legacy 8-, 11-, 13-, 15-, and 16-column files):
+The runner writes a 22-column CSV header once and appends one row per finished run (the reader also accepts legacy 8-, 11-, 13-, 15-, 16-, 20-, and 21-column files):
 
 - **`setup`**: Setup directory name.
 - **`task`**: Task directory name.
@@ -102,6 +102,8 @@ The runner writes a 20-column CSV header once and appends one row per finished r
 - **`lines_deleted`**: Lines deleted between the pristine `repo/` directory and the final workspace. Files larger than 4 MiB count as changed without line counting, and a line-ending-only change counts as a changed file with zero line changes. Empty for `timeout`, `budget`, `invalid`, and `error` rows.
 - **`files_changed`**: Count of added, deleted, modified, or symlink-changed entries between `repo/` and the final workspace (ignoring `__pycache__`, `.pytest_cache`, `.git`, and `*.pyc`). Files larger than 4 MiB are compared by size and chunked equality without line counting, and a line-ending-only change still increments `files_changed`. Empty for `timeout`, `budget`, `invalid`, and `error` rows.
 - **`tests_touched`**: `true` when any changed path lies under `tests/`, `false` otherwise, or empty for `timeout`, `budget`, `invalid`, and `error` rows. Treat all four diff columns as a rough proxy for a small, clean diff, not a quality verdict.
+- **`correct_at_timeout`**: Diagnostic only. `true` when the hidden tests pass on the final workspace of a `timeout` run, `false` when they fail, and empty for every other status or when timeout grading hits `--grade-timeout`, exits with another code, or fails to stage. Status stays `timeout`, `passed` stays `false`, and `duration_sec` stays the agent time so timeout rows remain comparable with other runs.
+- **`tokens_estimated`**: Estimate flag. `true` for a `timeout` or `budget` row whose cut streaming reply lacked reported output tokens and received an estimate, and `false` for every other row. The estimate sums characters from streamed `text_delta` and `thinking_delta` chunks, divides by `4` rounded up (`ceil(chars / 4)`), skips replies that already reported output tokens above `0`, and is included in `output_tokens` and `cost_output_usd`.
 
 Use one `--results` file per `EVAL_MODEL`: the v1 resume key is `(setup, task, pass_num)` and does not include the model, so switching models requires a new results file.
 
@@ -129,16 +131,16 @@ At the end of a run (and under `--summary-only`), the runner prints an 8-column 
 - **`Delta vs. stock-pi`**: Setup pass rate minus `stock-pi` pass rate in percentage points (`+16.7 pp`, `-16.7 pp`), `baseline` for `stock-pi`, or `n/a` when `stock-pi` has no completed runs.
 - **`Cost per Solve`**: Total spend across completed runs divided by `passed` runs formatted as `$0.0123`, or `n/a` when cost is unknown or nothing passed.
 
-Below the table, the runner prints one line per task in alphabetical order showing the lowest and highest passed counts across setups (`- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi)`), a single setup count when only one setup completed runs (`- task_01_bugfix: passed 2/5 (stock-pi)`), or `- task_x: no completed runs` when no completed run exists for that task.
+Below the table, the runner prints one line per task in alphabetical order showing the lowest and highest passed counts across setups (`- task_01_bugfix: passed 1/5 (heavy) to 3/5 (stock-pi)`), a single setup count when only one setup completed runs (`- task_01_bugfix: passed 2/5 (stock-pi)`), or `- task_x: no completed runs` when no completed run exists for that task. When a task and setup have at least one `timeout` row, the line appends `; time-limited <t>, of which correct <c>` (with `(<setup>)` when multiple setups completed runs), keeping the 8 summary table columns unchanged.
 
 ## Statuses and resume rules
 
 - **`passed`**: `pi` completed normally and `test_hidden.sh` exited `0`. Skipped on resume.
 - **`failed`**: `pi` completed normally and `test_hidden.sh` exited `1`, or grading timed out. Skipped on resume.
-- **`timeout`**: The agent container hit `--timeout` and was killed without grading. Skipped on resume.
-- **`budget`**: Streamed `usage.totalTokens` exceeded `--max-tokens` and the agent container was killed without grading. The token columns record usage measured up to the kill. Skipped on resume because an overrun is a property of the setup.
+- **`timeout`**: The agent container hit `--timeout` and was killed, then graded once in the separate no-network container to record diagnostic `correct_at_timeout`. Status stays `timeout`, `passed` stays `false`, diff columns stay empty, and `duration_sec` records only agent time; a timeout grading failure writes a note to `grade.log`, leaves `correct_at_timeout` empty, and never changes the status to `error`. Skipped on resume.
+- **`budget`**: Streamed `usage.totalTokens` exceeded `--max-tokens` and the agent container was killed without grading. The token and cost columns record usage measured up to the kill, including any cut-reply estimate when `tokens_estimated` is `true`. Skipped on resume because an overrun is a property of the setup.
 - **`invalid`**: The agent finished normally, but its completed compaction count was below `min_compactions` in `tasks/<task>/requirements.json`. The run is not graded, counts like `failed` in the summary, and is skipped on resume.
-- **`error`**: Infrastructure or provider failure (`pi` exited non-zero, emitted no `agent_settled`, ended with `stopReason` `error` or `aborted`, ended `auto_retry_end` with `success: false`, setup hook failed, or grading exited with a code other than `0` or `1`). Retried on resume.
+- **`error`**: Infrastructure or provider failure (`pi` exited non-zero, emitted no `agent_settled`, ended with `stopReason` `error` or `aborted`, ended `auto_retry_end` with `success: false`, setup hook failed, or grading exited with a code other than `0` or `1`). When the provider ends a reply with finish reason `content_filter`, the status stays `error` and the runner records `provider content filter` in the stderr log note and console line. Retried on resume.
 
 ## Pi invocation and stock-pi
 
@@ -169,7 +171,7 @@ Per-run logs are written under `logs/<setup>/` and scrubbed of `EVAL_API_KEY` be
 - **`<task>_pass<n>.hook.log`**: Captured stdout from `hooks/setup.sh`, created only when the setup defines a hook.
 - **`<task>_pass<n>.hook.stderr.log`**: Captured stderr from `hooks/setup.sh`, created only when the setup defines a hook.
 - **`<task>_pass<n>.grade.log`**: Combined output from `test_hidden.sh` during grading.
-- **`proxy.log`**: Scrubbed access log of the proxy container (method, path, status, duration, and bytes; never headers or bodies), appended across runs.
+- **`proxy.log`**: Scrubbed access log of the proxy container, appended across runs (never headers or bodies). Each accepted request writes two lines: a `START` line (timestamp, method, and sanitized path) logged after route validation and before the request body is read, and a completion line (timestamp, method, sanitized path, status, duration, and bytes) so a request still in flight at a kill leaves its `START` line.
 
 ## Concurrency = 1
 
@@ -229,7 +231,9 @@ visible `unittest` tests available inside `repo/`.
 
 See [`tasks/README.md`](tasks/README.md) for the full task contract, grading
 exit codes, and step-by-step instructions to add and validate new tasks with
-`scripts/check_tasks.py`.
+`scripts/check_tasks.py`. The wall-clock limit is controlled globally by
+`--timeout`, and a per-task timeout is planned under roadmap entry R12 in
+`docs/PLAN.md`.
 
 ## Community Results
 
@@ -244,7 +248,7 @@ CI runs on every push and checks the parts that are easy to get wrong:
 
 - **Definition of Done 1**: the image builds, and `pi --help`, `pi --version` and every flag the runner uses exist inside it.
 - **Definition of Done 2**: all three tasks fail on the unmodified repo inside a `--network none` container with exit code 1, and planted cheat files do not change that.
-- **Runner in Docker**: a stub `pi` proves the isolation without an API key: read-only setup, hidden tests unreachable, non-root user, scrubbed key, cheat, timeout and error handling, resume.
+- **Runner in Docker**: a stub `pi` proves the isolation without an API key: read-only setup, hidden tests unreachable, non-root user, scrubbed key, cheat, timeout grading, estimated tokens, proxy `START` line, error handling, and resume.
 - **Unit tests** on Python 3.11, 3.12, 3.14 and Windows.
 
 The manual `E2E Eval` workflow runs a real evaluation with the secret `EVAL_API_KEY` and uploads `results.csv` and `logs/`.
