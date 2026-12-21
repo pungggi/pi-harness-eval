@@ -75,6 +75,7 @@ python3 eval_runner.py --summary-only
 - **`--image`** (default `pi-eval-runner`): Docker image name used for preflight, hooks, agent runs, and grading.
 - **`--grade-timeout`** (default `120`): Maximum wall-clock seconds for the hidden grading container (timeout records `failed`).
 - **`--thinking`**: Optional thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) passed to `pi` via `--thinking`.
+- **`--thinking-mode`**: Optional vendor thinking switch (`enabled` or `disabled`) written to `samplingParams.thinking` on the generated `eval` model entry; the effective value (`enabled`, `disabled`, or `default`) is logged in the dry-run and per-run headers and, when set, at the top of the stderr log.
 - **`--models-template`**: Optional JSON template file supporting `{{EVAL_BASE_URL}}`, `{{EVAL_MODEL}}`, and `{{EVAL_API_KEY}}` (replaced with `$EVAL_API_KEY`).
 - **`--keep-workdirs`**: Keep per-run temporary workspace and agent directories on disk for debugging.
 
@@ -159,7 +160,7 @@ Using `--offline` prevents network calls to `pi.dev` and eliminates catalog drif
 Each subdirectory under `setups/` mirrors `~/.pi/agent` (`settings.json`, `keybindings.json`, `mcp.json`, `models.json`, `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `extensions/`, `skills/`, `prompts/`, `themes/`). Never commit `auth.json`, session files, `npm/`, or `tmp/` into a setup.
 
 - **Setup hook**: If `setups/<name>/hooks/setup.sh` exists, it runs before the agent in a separate container with internet egress, bounded by `--hook-timeout` (default 300 s). It gets `/pi-setup` mounted read-only, `/pi-agent` mounted read-write, and no `EVAL_API_KEY`. User-level npm packages install into `<agent-dir>/npm`, and `--offline` still loads an installed pinned package (`dist/core/package-manager.js` only skips installs and update checks). Use `pi --agent-dir /pi-agent update` in `hooks/setup.sh` and pin exact package versions in `settings.json` for reproducibility.
-- **`models.json` merge**: The runner generates the `eval` provider with `baseUrl` pointing at the in-network proxy (`http://eval-proxy:8080<base path>`) and `apiKey: "$EVAL_API_KEY"`, which is the dummy value `eval-proxy-dummy` inside the agent container. It overwrites any `eval` provider in a setup's `models.json`, while keeping the setup's other providers and `modelOverrides`. Invalid JSON exits with code `2`.
+- **`models.json` merge**: The runner generates the `eval` provider with `baseUrl` pointing at the in-network proxy (`http://eval-proxy:8080<base path>`) and `apiKey: "$EVAL_API_KEY"`, which is the dummy value `eval-proxy-dummy` inside the agent container. It overwrites any `eval` provider in a setup's `models.json`, while keeping the setup's other providers and `modelOverrides`. When `--thinking-mode` is set, `samplingParams.thinking` is set or overwritten only on the entry whose `id` matches `EVAL_MODEL` inside the `eval` provider the runner generates, preserving any other keys in an existing `samplingParams` object. Invalid JSON exits with code `2`.
 - **Security note**: The agent container never receives the real key and has no route to the internet; only the proxy container holds the key. This limits what hostile extensions, hooks, and skills can steal, but they still run with the agent's tools and can reach the inference API, so review setups before running them (see [Security model](#security-model) and [Limitations](#limitations)).
 
 ## Logs
@@ -167,7 +168,7 @@ Each subdirectory under `setups/` mirrors `~/.pi/agent` (`settings.json`, `keybi
 Per-run logs are written under `logs/<setup>/` and scrubbed of `EVAL_API_KEY` before hitting disk:
 
 - **`<task>_pass<n>.log`**: Streamed JSONL event output from `pi` stdout (line-buffered so timed-out runs retain partial logs).
-- **`<task>_pass<n>.stderr.log`**: Captured stderr from `pi` (and hook failure notes if a setup hook failed).
+- **`<task>_pass<n>.stderr.log`**: Captured stderr from `pi` (prefixed with `[eval_runner] thinking-mode: <enabled|disabled>` when `--thinking-mode` is set, plus hook failure notes or `[eval_runner] provider content filter` when applicable).
 - **`<task>_pass<n>.hook.log`**: Captured stdout from `hooks/setup.sh`, created only when the setup defines a hook.
 - **`<task>_pass<n>.hook.stderr.log`**: Captured stderr from `hooks/setup.sh`, created only when the setup defines a hook.
 - **`<task>_pass<n>.grade.log`**: Combined output from `test_hidden.sh` during grading.
@@ -185,11 +186,11 @@ Measure a setup's fixed prompt, tool, skill, and package overhead before spendin
 python3 eval_runner.py --report-setups --report-json report.json
 ```
 
-The runner creates a per-setup Docker `--internal` network and starts `/usr/local/bin/eval-proxy.mjs` in capture mode with no `bridge` attachment, so the probe container has zero internet egress and no `--network host` flag is used on any platform. The capture proxy rejects malformed JSON with HTTP `400`, caps bodies at 8 MB (HTTP `413`), writes only sanitized system messages and tool schemas to `/capture/request.json`, and is torn down right after capture. See [`docs/SETUP-REPORT.md`](docs/SETUP-REPORT.md) for details, limits, and the HarnessTax evaluation.
+The runner creates a per-setup Docker `--internal` network and starts `/usr/local/bin/eval-proxy.mjs` in capture mode with no `bridge` attachment, so the probe container has zero internet egress and no `--network host` flag is used on any platform. The capture proxy rejects malformed JSON with HTTP `400`, caps bodies at 8 MB (HTTP `413`), and writes only sanitized system messages, tool schemas, and (when present in the request body) `thinking` and `reasoning_effort` to `/capture/request.json` before teardown. See [`docs/SETUP-REPORT.md`](docs/SETUP-REPORT.md) for details, limits, and the HarnessTax evaluation.
 
-| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |
-| --- | --- | --- | --- | --- | --- | --- |
-| stock-pi | 2335 | 583 | 4 | 2956 | 0 (agent_dir) | none |
+| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages | Thinking |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| stock-pi | 2335 | 583 | 4 | 2956 | 0 (agent_dir) | none | - |
 
 The numbers are the `stock-pi` row as CI prints it. A fixture setup with one
 appended instruction and one skill reports a larger system prompt and

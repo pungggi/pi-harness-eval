@@ -219,6 +219,14 @@ if sub == "run":
         ws_src = Path(ws_mount.split("src=", 1)[1].split(",", 1)[0])
         setup_mount = next((a for a in args if "target=/pi-setup" in a), "")
         setup_name = Path(setup_mount.split("src=", 1)[1].split(",", 1)[0]).name
+        dump_models_path = os.environ.get("FAKE_DOCKER_DUMP_MODELS")
+        if dump_models_path:
+            agent_mount = next((a for a in args if "target=/pi-agent" in a), "")
+            agent_src = Path(agent_mount.split("src=", 1)[1].split(",", 1)[0])
+            Path(dump_models_path).write_text(
+                (agent_src / "models.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
 
         if mode == "agent_timeout":
             print(json.dumps({"type": "session", "version": 3}), flush=True)
@@ -1468,6 +1476,79 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertIn("--cap-drop=ALL", pf_calls[0]["args"])
             self.assertIn("--security-opt=no-new-privileges", pf_calls[0]["args"])
             self.assertEqual(pf_calls[0]["eval_api_key"], eval_runner.DUMMY_API_KEY)
+
+    def test_thinking_mode_dry_run_logs_csv_and_staged_models_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+
+            bad = self._run_cli(
+                ["--dry-run", "--thinking-mode", "bogus", "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                root,
+            )
+            self.assertEqual(bad.returncode, 2)
+
+            for flag_args, label, thinking_mode in (
+                ([], "default", None),
+                (["--thinking-mode", "enabled"], "enabled", "enabled"),
+                (["--thinking-mode", "disabled"], "disabled", "disabled"),
+            ):
+                with self.subTest(thinking_mode=label):
+                    dry = self._run_cli(
+                        ["--dry-run", *flag_args, "--setups-dir", str(setups_dir), "--tasks-dir", str(tasks_dir)],
+                        root,
+                    )
+                    self.assertEqual(dry.returncode, 0, dry.stderr)
+                    self.assertIn(f"thinking_mode={label}", dry.stdout.splitlines()[0])
+
+                    case_dir = root / f"run_{label}"
+                    case_dir.mkdir()
+                    dumped = case_dir / "staged_models.json"
+                    results_csv = case_dir / "results.csv"
+                    proc = self._run_cli(
+                        [
+                            "--passes",
+                            "1",
+                            *flag_args,
+                            "--results",
+                            str(results_csv),
+                            "--setups-dir",
+                            str(setups_dir),
+                            "--tasks-dir",
+                            str(tasks_dir),
+                        ],
+                        case_dir,
+                        env_overrides={
+                            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                            "EVAL_API_KEY": "dummy-secret",
+                            "FAKE_DOCKER_DUMP_MODELS": str(dumped),
+                        },
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn(f"(thinking_mode={label})", proc.stdout)
+
+                    header = results_csv.read_text(encoding="utf-8").splitlines()[0].split(",")
+                    self.assertEqual(len(header), 22)
+
+                    stderr_lines = (case_dir / "logs" / "stock-pi" / "sample_bugfix_pass1.stderr.log").read_text(
+                        encoding="utf-8"
+                    ).splitlines()
+                    if thinking_mode is None:
+                        self.assertFalse(any("thinking-mode:" in line for line in stderr_lines))
+                    else:
+                        self.assertEqual(stderr_lines[0], f"[eval_runner] thinking-mode: {thinking_mode}")
+
+                    staged_doc = json.loads(dumped.read_text(encoding="utf-8"))
+                    expected_doc = eval_runner.build_eval_models_doc(
+                        "http://eval-proxy:8080/v1",
+                        eval_runner.DEFAULT_MODEL,
+                        thinking_mode=thinking_mode,
+                    )
+                    self.assertEqual(staged_doc, expected_doc)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ EVAL_MODEL_TOKEN = "{{EVAL_MODEL}}"
 EVAL_MODEL_PLACEHOLDER = f"eval/{EVAL_MODEL_TOKEN}"
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+THINKING_MODES = ("enabled", "disabled")
 
 CSV_COLUMNS = [
     "setup",
@@ -725,9 +726,49 @@ def _substitute_placeholders(value: Any, replacements: dict[str, str]) -> Any:
     return value
 
 
-def build_eval_models_doc(base_url: str, model_id: str) -> dict[str, Any]:
+def _apply_thinking_mode(
+    eval_doc: dict[str, Any],
+    model_id: str,
+    thinking_mode: Optional[str],
+) -> None:
+    """Set samplingParams.thinking on the generated eval model entry when requested."""
+    if thinking_mode is None:
+        return
+    if thinking_mode not in THINKING_MODES:
+        raise ConfigError(
+            f"--thinking-mode must be one of {', '.join(THINKING_MODES)}, got {thinking_mode!r}"
+        )
+    providers = eval_doc.get("providers")
+    if not isinstance(providers, dict):
+        return
+    eval_provider = providers.get("eval")
+    if not isinstance(eval_provider, dict):
+        return
+    models = eval_provider.get("models")
+    if not isinstance(models, list):
+        return
+    for entry in models:
+        if isinstance(entry, dict) and entry.get("id") == model_id:
+            existing = entry.get("samplingParams")
+            if existing is None:
+                merged_params: dict[str, Any] = {}
+            elif isinstance(existing, dict):
+                merged_params = dict(existing)
+            else:
+                raise ConfigError(
+                    f"Invalid 'samplingParams' for eval/{model_id}: must be a JSON object"
+                )
+            merged_params["thinking"] = {"type": thinking_mode}
+            entry["samplingParams"] = merged_params
+
+
+def build_eval_models_doc(
+    base_url: str,
+    model_id: str,
+    thinking_mode: Optional[str] = None,
+) -> dict[str, Any]:
     """Build the default eval provider models.json document."""
-    return {
+    doc: dict[str, Any] = {
         "providers": {
             "eval": {
                 "baseUrl": base_url,
@@ -766,6 +807,8 @@ def build_eval_models_doc(base_url: str, model_id: str) -> dict[str, Any]:
             }
         }
     }
+    _apply_thinking_mode(doc, model_id, thinking_mode)
+    return doc
 
 
 def load_models_template(
@@ -794,12 +837,14 @@ def generate_models_json(
     model_id: str,
     setup_models_path: Optional[Path] = None,
     template_path: Optional[Path] = None,
+    thinking_mode: Optional[str] = None,
 ) -> dict[str, Any]:
     """Generate final models.json content where the eval provider always wins."""
     if template_path is not None:
         eval_doc = load_models_template(template_path, base_url, model_id)
     else:
         eval_doc = build_eval_models_doc(base_url, model_id)
+    _apply_thinking_mode(eval_doc, model_id, thinking_mode)
 
     merged: dict[str, Any] = {}
     merged_providers: dict[str, Any] = {}
@@ -2505,9 +2550,13 @@ def _stream_pipe_to_file(
     secret: Optional[str],
     collected_lines: Optional[list[str]] = None,
     on_line: Optional[Any] = None,
+    header: Optional[str] = None,
 ) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
+        if header:
+            log_file.write(scrub_secret(header, secret))
+            log_file.flush()
         while True:
             raw = pipe.readline()
             if not raw:
@@ -2547,6 +2596,7 @@ def _run_container_streaming(
     max_tokens: int = 0,
     budget_exceeded: Optional[threading.Event] = None,
     env: Optional[Mapping[str, str]] = None,
+    stderr_header: Optional[str] = None,
 ) -> tuple[int, bool, float, list[str]]:
     """Run a container, stream stdout/stderr line by line, and enforce timeout/budget."""
     collected: list[str] = []
@@ -2594,7 +2644,7 @@ def _run_container_streaming(
     )
     t_err = threading.Thread(
         target=_stream_pipe_to_file,
-        args=(proc.stderr, stderr_log, secret, None),
+        args=(proc.stderr, stderr_log, secret, None, None, stderr_header),
         daemon=True,
     )
     t_out.start()
@@ -2734,6 +2784,7 @@ def execute_single_run(
     memory: Optional[str] = None,
     cpus: Optional[str] = None,
     hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
+    thinking_mode: Optional[str] = None,
 ) -> ResultRow:
     """Execute hook (if present), agent container, and grading container for one run."""
     setup_dir = setups_dir / spec.setup
@@ -2749,6 +2800,7 @@ def execute_single_run(
         model_id=model_id,
         setup_models_path=setup_models_path if setup_models_path.exists() else None,
         template_path=template_path,
+        thinking_mode=thinking_mode,
     )
 
     setup_logs_dir = logs_dir / spec.setup
@@ -2809,6 +2861,8 @@ def execute_single_run(
                         f"Setup hook failed with exit code {hook_rc}; "
                         f"see {hook_err_log.name}\n"
                     )
+                if thinking_mode is not None:
+                    msg = f"[eval_runner] thinking-mode: {thinking_mode}\n{msg}"
                 stderr_log.write_text(msg, encoding="utf-8")
                 hook_ci, hook_co = compute_run_costs(0, 0, 0, 0, pricing)
                 return ResultRow(
@@ -2844,6 +2898,11 @@ def execute_single_run(
             cpus=cpus,
         )
         agent_env = make_agent_env()
+        stderr_header = (
+            f"[eval_runner] thinking-mode: {thinking_mode}\n"
+            if thinking_mode is not None
+            else None
+        )
         budget_exceeded = threading.Event()
         if max_tokens > 0:
             agent_rc, agent_timed_out, duration_sec, stdout_lines = (
@@ -2859,6 +2918,7 @@ def execute_single_run(
                     max_tokens=max_tokens,
                     budget_exceeded=budget_exceeded,
                     env=agent_env,
+                    stderr_header=stderr_header,
                 )
             )
         else:
@@ -2873,6 +2933,7 @@ def execute_single_run(
                     tracker=tracker,
                     collect_stdout=True,
                     env=agent_env,
+                    stderr_header=stderr_header,
                 )
             )
 
@@ -3113,6 +3174,7 @@ def run_dry_run(
     memory: Optional[str] = None,
     cpus: Optional[str] = None,
     hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
+    thinking_mode: Optional[str] = None,
 ) -> None:
     """Validate configuration and print the execution plan without running Docker."""
     upstream = parse_upstream_url(base_url)
@@ -3130,13 +3192,15 @@ def run_dry_run(
     skipped = len(plan) - len(pending)
     net_name = make_network_name("dryrun")
     proxy_name = make_proxy_name("dryrun")
+    thinking_mode_label = thinking_mode or "default"
 
     print(
         scrub_secret(
             f"Dry run: model=eval/{model_id}, base_url={upstream.raw}, "
             f"proxy_url={upstream.proxy_base_url}, image={image}, "
             f"timeout={timeout_sec}s, grade_timeout={grade_timeout_sec}s, "
-            f"hook_timeout={hook_timeout_sec}s, pids_limit={pids_limit}",
+            f"hook_timeout={hook_timeout_sec}s, pids_limit={pids_limit}, "
+            f"thinking_mode={thinking_mode_label}",
             api_key,
         )
     )
@@ -3211,10 +3275,12 @@ class SetupReportEntry:
     skills_source: str
     packages: tuple[str, ...]
     system_prompt_text: str
+    thinking: Optional[dict[str, Any]] = None
+    reasoning_effort: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize entry for --report-json (never includes headers or credentials)."""
-        return {
+        doc: dict[str, Any] = {
             "setup": self.setup,
             "system_prompt_chars": self.system_prompt_chars,
             "est_tokens": self.est_tokens,
@@ -3226,6 +3292,11 @@ class SetupReportEntry:
             "packages": list(self.packages),
             "system_prompt_text": self.system_prompt_text,
         }
+        if self.thinking is not None:
+            doc["thinking"] = self.thinking
+        if self.reasoning_effort is not None:
+            doc["reasoning_effort"] = self.reasoning_effort
+        return doc
 
 
 def build_report_probe_command(
@@ -3388,6 +3459,10 @@ def parse_captured_request(
     skills_count, skills_source = count_skills_from_prompt_or_dir(
         system_prompt_text, agent_dir
     )
+    raw_thinking = payload.get("thinking")
+    thinking = raw_thinking if isinstance(raw_thinking, dict) else None
+    raw_effort = payload.get("reasoning_effort")
+    reasoning_effort = raw_effort if isinstance(raw_effort, str) else None
     return SetupReportEntry(
         setup=setup,
         system_prompt_chars=system_prompt_chars,
@@ -3399,21 +3474,29 @@ def parse_captured_request(
         skills_source=skills_source,
         packages=tuple(packages),
         system_prompt_text=system_prompt_text,
+        thinking=thinking,
+        reasoning_effort=reasoning_effort,
     )
 
 
 def format_setup_report_table(entries: Sequence[SetupReportEntry]) -> str:
     """Format static setup report entries as a Markdown table."""
     lines = [
-        "| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Setup | System Chars | Est. Tokens | Tools | Tool Schema Chars | Skills | Packages | Thinking |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for entry in entries:
         pkgs_str = ", ".join(entry.packages) if entry.packages else "none"
+        thinking_type = (
+            entry.thinking.get("type") if isinstance(entry.thinking, dict) else None
+        )
+        thinking_cell = (
+            thinking_type if isinstance(thinking_type, str) and thinking_type else "-"
+        )
         lines.append(
             f"| {entry.setup} | {entry.system_prompt_chars} | {entry.est_tokens} | "
             f"{entry.tools} | {entry.tool_schema_chars} | "
-            f"{entry.skills} ({entry.skills_source}) | {pkgs_str} |"
+            f"{entry.skills} ({entry.skills_source}) | {pkgs_str} | {thinking_cell} |"
         )
     return "\n".join(lines)
 
@@ -3454,6 +3537,7 @@ def run_setup_report(
     base_path: str = "/v1",
     pids_limit: int = DEFAULT_PIDS_LIMIT,
     hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
+    thinking_mode: Optional[str] = None,
 ) -> list[SetupReportEntry]:
     """Probe each setup via an internal-network capture proxy without model calls."""
     for setup in setups:
@@ -3475,6 +3559,7 @@ def run_setup_report(
             model_id=model_id,
             setup_models_path=setup_models_path if setup_models_path.exists() else None,
             template_path=template_path,
+            thinking_mode=thinking_mode,
         )
         temp_root = Path(
             tempfile.mkdtemp(prefix=f"pi_eval_report_{_sanitize_name_part(setup)}_")
@@ -3740,6 +3825,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional thinking level passed to pi via --thinking",
     )
     parser.add_argument(
+        "--thinking-mode",
+        choices=THINKING_MODES,
+        default=None,
+        help="Optional vendor thinking switch added to samplingParams.thinking on the generated eval model entry",
+    )
+    parser.add_argument(
         "--models-template",
         type=Path,
         default=None,
@@ -3804,6 +3895,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     base_path=upstream.base_path,
                     pids_limit=pids_limit,
                     hook_timeout_sec=hook_timeout,
+                    thinking_mode=args.thinking_mode,
                 )
             except KeyboardInterrupt:
                 tracker.cleanup()
@@ -3857,6 +3949,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 memory=memory_limit,
                 cpus=cpus_limit,
                 hook_timeout_sec=hook_timeout,
+                thinking_mode=args.thinking_mode,
             )
             return 0
 
@@ -3917,10 +4010,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if had_torn_last_line:
                 rewrite_clean_results(args.results, existing_rows, secret=api_key)
 
+            thinking_mode_label = args.thinking_mode or "default"
             for spec in pending:
                 proxy_session.ensure_alive()
                 print(
-                    f"Running {spec.setup} / {spec.task} / pass {spec.pass_num}...",
+                    f"Running {spec.setup} / {spec.task} / pass {spec.pass_num} "
+                    f"(thinking_mode={thinking_mode_label})...",
                     flush=True,
                 )
                 row = execute_single_run(
@@ -3946,6 +4041,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     memory=memory_limit,
                     cpus=cpus_limit,
                     hook_timeout_sec=hook_timeout,
+                    thinking_mode=args.thinking_mode,
                 )
                 append_result_row(args.results, row, secret=api_key)
                 existing_rows.append(row)
