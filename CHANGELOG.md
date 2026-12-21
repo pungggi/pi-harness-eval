@@ -4,6 +4,22 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- **Diagnostic timeout grading (`correct_at_timeout`)**: Timed-out runs are now graded once on their final workspace inside the separate no-network grading container so reviewers can tell whether a workspace was already correct when `--timeout` hit. The new 21st CSV column records `true`, `false`, or empty (for non-timeout rows, non-0/1 exit codes, grade timeouts, or staging errors, each noted in `grade.log` without turning the row into `error`), and per-task summary lines append `; time-limited <t>, of which correct <c>` when a task and setup have timeout rows. Why: a `timeout` outcome otherwise hides whether work was already solved.
+- **Estimated output tokens (`tokens_estimated`)**: Replies cut while streaming on `timeout` or `budget` rows now estimate missing output tokens as `ceil(chars / 4)` over streamed `text_delta` and `thinking_delta` chunks, skipped when the reply already reported output tokens above `0`. The estimate is added to `output_tokens` and included in `cost_output_usd`, and the new 22nd CSV column marks those rows `true` (`false` otherwise). Why: killing a streaming reply drops its final usage chunk, undercounting tokens and list-price cost.
+- **Content-filter error detail**: When a provider ends a reply with finish reason `content_filter` (matched on `rawStopReason`, with an exact fallback on `errorMessage`), the runner appends `[eval_runner] provider content filter` to the stderr log and prints `-> error: provider content filter (...)` on the console line without adding a CSV column. Status stays `error` so resume retries it. Why: a bare `error` hides why the provider stopped the reply.
+- **Proxy request `START` line (`docker/eval-proxy.mjs`)**: Writes one timestamped `START` line (method and sanitized path) after route validation and before reading the request body, alongside the unchanged completion line and single-log guard. No headers or bodies are logged. Why: a request still open when the agent is killed previously left no trace in `proxy.log`.
+- **Unit, fake-docker, and Docker stub tests**: Covers timeout grading outcomes, all CSV widths and tail validation, the per-task time-limited clause, token estimates for `timeout` and `budget` (and `false` elsewhere), all three content-filter variants, Docker timeout grading, and proxy `START` line persistence for an in-flight request.
+- **Documentation**: Updates `README.md` for the 22 columns, diagnostic and estimate labels, per-task clause, content-filter detail, two-line `proxy.log`, and the `--timeout` / R12 sentence in `Tasks`, and adds deviations D31 to D33 in `docs/DEVIATIONS.md`.
+
+### Changed
+
+- **CSV schema (22 columns)**: Appends `correct_at_timeout` and `tokens_estimated` after `tests_touched`. The reader accepts 8-, 11-, 13-, 15-, 16-, 20-, 21-, and 22-column files.
+- **Timeout row grading and summary**: `status` stays `timeout`, `passed` stays `false`, diff columns stay empty, `duration_sec` stays the agent time, and the summary table keeps its 8 columns. Staging and grading now share `_stage_and_run_grade(...)` so normal and timeout grading follow the same container contract.
+
 ## [0.3.0] - 2026-12-21
 
 Official run on commit `fd6fac0` (E2E Eval workflow run 50890618770 in this

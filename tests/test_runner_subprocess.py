@@ -177,13 +177,17 @@ if sub == "run":
         sys.exit(0)
 
     if "/grade/test_hidden.sh" in args:
-        if mode == "grade_timeout":
+        grade_mode = os.environ.get("FAKE_DOCKER_GRADE_MODE", mode)
+        if grade_mode == "grade_timeout":
             print("grading starting", flush=True)
             time.sleep(30)
             sys.exit(0)
-        if mode == "grade_error":
+        if grade_mode == "grade_error":
             sys.stderr.write("pytest internal error\n")
             sys.exit(3)
+        if grade_mode == "grade_exit_2":
+            sys.stderr.write("usage error\n")
+            sys.exit(2)
         # Check container name / setup from earlier args or workspace file
         grade_mount = next((a for a in args if "target=/grade" in a), "")
         src_part = grade_mount.split("src=", 1)[1].split(",", 1)[0]
@@ -229,6 +233,79 @@ if sub == "run":
             )
             time.sleep(30)
             sys.exit(0)
+
+        if mode == "agent_timeout_fix":
+            app = ws_src / "app.py"
+            app.write_text(app.read_text(encoding="utf-8").replace("return a - b", "return a + b"), encoding="utf-8")
+            print(json.dumps({"type": "session", "version": 3}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "usage": {"input": 11, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 13},
+                    }
+                ),
+                flush=True,
+            )
+            time.sleep(30)
+            sys.exit(0)
+
+        if mode in ("agent_timeout_stream_cut", "agent_timeout_stream_cut_zero", "agent_budget_stream_cut"):
+            print(json.dumps({"type": "session", "version": 3}), flush=True)
+            print(json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "toolUse",
+                            "usage": {"input": 100, "output": 20, "cacheRead": 10, "cacheWrite": 0, "totalTokens": 130},
+                        },
+                    }
+                ),
+                flush=True,
+            )
+            print(json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}), flush=True)
+            if mode == "agent_timeout_stream_cut":
+                print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "plan"}}), flush=True)
+                print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello"}}), flush=True)
+            elif mode == "agent_timeout_stream_cut_zero":
+                usage_zero = {"input": 10, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 10}
+                print(json.dumps({"type": "message_update", "usage": usage_zero, "assistantMessageEvent": {"type": "thinking_delta", "delta": "plan"}}), flush=True)
+                print(json.dumps({"type": "message_update", "usage": usage_zero, "assistantMessageEvent": {"type": "text_delta", "delta": "hello"}}), flush=True)
+            else:
+                usage_over = {"input": 500, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 500}
+                print(json.dumps({"type": "message_update", "usage": usage_over, "assistantMessageEvent": {"type": "thinking_delta", "delta": "plan"}}), flush=True)
+                print(json.dumps({"type": "message_update", "usage": usage_over, "assistantMessageEvent": {"type": "text_delta", "delta": "hello"}}), flush=True)
+            time.sleep(30)
+            sys.exit(0)
+
+        if mode in ("agent_content_filter", "agent_content_filter_openrouter", "agent_content_filter_fallback"):
+            print(json.dumps({"type": "session", "version": 3}))
+            msg = {
+                "role": "assistant",
+                "stopReason": "error",
+                "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0},
+            }
+            if mode == "agent_content_filter":
+                msg["rawStopReason"] = "content_filter"
+                msg["errorMessage"] = "Provider finish_reason: content_filter"
+            elif mode == "agent_content_filter_openrouter":
+                msg["rawStopReason"] = "content_filter.safety"
+                msg["errorMessage"] = "Provider finish_reason: content_filter (native_finish_reason: safety)"
+            else:
+                msg["errorMessage"] = "Provider finish_reason: content_filter"
+            print(json.dumps({"type": "message_end", "message": msg}))
+            print(json.dumps({"type": "auto_retry_end", "success": False}))
+            print(json.dumps({"type": "agent_settled", "aborted": False}))
+            sys.exit(0)
+
+        if mode == "agent_error_stream_cut":
+            print(json.dumps({"type": "session", "version": 3}))
+            print(json.dumps({"type": "message_start", "message": {"role": "assistant", "stopReason": "pending"}}))
+            print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "partial text"}}))
+            sys.exit(1)
 
         if mode == "agent_error_exit0" and setup_name != "stock-pi":
             print(json.dumps({"type": "session", "version": 3}))
@@ -448,12 +525,12 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertNotIn(secret, csv_text)
             self.assertIn("stock-pi,sample_bugfix,1,true,", csv_text)
             self.assertIn(
-                ",passed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0,0,1,1,1,false",
+                ",passed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0,0,1,1,1,false,,false",
                 csv_text,
             )
             self.assertIn("custom,sample_bugfix,1,false,", csv_text)
             self.assertIn(",error,", csv_text)
-            self.assertIn(",error,0,0,0,0.0000000000,0.0000000000,deepseek-v4.1-flash,1.10.0,0,,,,", csv_text)
+            self.assertIn(",error,0,0,0,0.0000000000,0.0000000000,deepseek-v4.1-flash,1.10.0,0,,,,,,false", csv_text)
 
             call_records = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
             proxy_records = [r for r in call_records if "/usr/local/bin/eval-proxy.mjs" in r["args"]]
@@ -486,9 +563,9 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertIn("custom", " ".join(agent_calls[0]))
             csv_after = (root / "results.csv").read_text(encoding="utf-8").splitlines()
             # custom finished normally without changing app.py: diff metrics filled with 0,0,0,false
-            self.assertTrue(csv_after[-1].endswith(",failed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0,0,0,0,0,false"))
+            self.assertTrue(csv_after[-1].endswith(",failed,20,5,125,0.0001250000,0.0000500000,deepseek-v4.1-flash,1.10.0,0,0,0,0,false,,false"))
 
-    def test_agent_timeout_kills_container_keeps_partial_log_and_skips_grading(self) -> None:
+    def test_agent_timeout_kills_container_keeps_partial_log_and_grades(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bin_dir = root / "bin"
@@ -518,18 +595,228 @@ class RunnerSubprocessTests(unittest.TestCase):
                 },
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            csv_text = (root / "results.csv").read_text(encoding="utf-8")
-            self.assertIn("stock-pi,sample_bugfix,1,false,", csv_text)
-            self.assertIn(",timeout,", csv_text)
-            self.assertTrue(csv_text.splitlines()[-1].endswith(",,,,"))
+            rows, _ = eval_runner.load_results(root / "results.csv")
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row.status, "timeout")
+            self.assertFalse(row.passed)
+            self.assertIsNone(row.lines_added)
+            self.assertIsNone(row.lines_deleted)
+            self.assertIsNone(row.files_changed)
+            self.assertIsNone(row.tests_touched)
+            self.assertIs(row.correct_at_timeout, False)
+            self.assertIs(row.tokens_estimated, False)
+            self.assertLess(row.duration_sec, 5.0)
+            self.assertIn("; time-limited 1, of which correct 0", proc.stdout)
 
             partial_log = (root / "logs" / "stock-pi" / "sample_bugfix_pass1.log").read_text(encoding="utf-8")
             self.assertIn("message_update", partial_log)
-            self.assertFalse((root / "logs" / "stock-pi" / "sample_bugfix_pass1.grade.log").exists())
+            self.assertTrue((root / "logs" / "stock-pi" / "sample_bugfix_pass1.grade.log").exists())
 
             calls = [json.loads(line)["args"] for line in docker_log.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(c[0] == "kill" and c[1].startswith("pi-eval-") for c in calls))
-            self.assertFalse(any("/grade/test_hidden.sh" in c for c in calls))
+            grade_calls = [c for c in calls if "/grade/test_hidden.sh" in c]
+            self.assertEqual(len(grade_calls), 1)
+
+    def test_timeout_grading_correct_true_and_empty_error_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+
+            cases = [
+                ("correct_true", "agent_timeout_fix", "normal", True, None),
+                ("grade_exit_2", "agent_timeout", "grade_exit_2", None, "Timeout diagnostic grading exited with code 2 (left empty)"),
+                ("grade_timeout", "agent_timeout", "grade_timeout", None, "Grading timed out after 1s (timeout diagnostic left empty)"),
+            ]
+            for label, agent_mode, grade_mode, expected_cat, expected_note in cases:
+                with self.subTest(label=label):
+                    case_dir = root / label
+                    case_dir.mkdir()
+                    results_csv = case_dir / "results.csv"
+                    proc = self._run_cli(
+                        [
+                            "--passes",
+                            "1",
+                            "--timeout",
+                            "1",
+                            "--grade-timeout",
+                            "1",
+                            "--results",
+                            str(results_csv),
+                            "--setups-dir",
+                            str(setups_dir),
+                            "--tasks-dir",
+                            str(tasks_dir),
+                        ],
+                        case_dir,
+                        env_overrides={
+                            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                            "EVAL_API_KEY": "dummy-secret",
+                            "FAKE_DOCKER_MODE": agent_mode,
+                            "FAKE_DOCKER_GRADE_MODE": grade_mode,
+                        },
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    rows, _ = eval_runner.load_results(results_csv)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0].status, "timeout")
+                    self.assertFalse(rows[0].passed)
+                    self.assertIsNone(rows[0].lines_added)
+                    self.assertIs(rows[0].correct_at_timeout, expected_cat)
+                    if expected_note is not None:
+                        grade_log = (case_dir / "logs" / "stock-pi" / "sample_bugfix_pass1.grade.log").read_text(encoding="utf-8")
+                        self.assertIn(expected_note, grade_log)
+
+            # Staging failure on timeout keeps status=timeout, leaves correct_at_timeout empty, and logs note.
+            stage_logs = root / "stage_logs"
+            real_copytree = shutil.copytree
+            calls = 0
+
+            def fail_timeout_stage(src, dst, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    raise shutil.Error("disk full")
+                return real_copytree(src, dst, *args, **kwargs)
+
+            def fake_timeout_stream(*args, **kwargs):
+                lines = [
+                    json.dumps({"type": "message_update", "usage": {"input": 10, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 11}}) + "\n",
+                ]
+                return -9, True, 1.0, lines
+
+            tracker = eval_runner.ActiveContainerTracker()
+            with (
+                mock.patch("eval_runner._run_container_streaming", side_effect=fake_timeout_stream),
+                mock.patch("eval_runner.shutil.copytree", side_effect=fail_timeout_stage),
+            ):
+                row = eval_runner.execute_single_run(
+                    eval_runner.RunSpec("stock-pi", "sample_bugfix", 1),
+                    setups_dir=setups_dir,
+                    tasks_dir=tasks_dir,
+                    logs_dir=stage_logs,
+                    image="pi-eval-runner",
+                    base_url="http://localhost",
+                    model_id="m",
+                    thinking=None,
+                    timeout_sec=1,
+                    grade_timeout_sec=1,
+                    template_path=None,
+                    keep_workdirs=False,
+                    api_key="dummy-stage-key",
+                    tracker=tracker,
+                )
+            self.assertEqual(row.status, "timeout")
+            self.assertFalse(row.passed)
+            self.assertIsNone(row.correct_at_timeout)
+            stage_grade_log = (stage_logs / "stock-pi" / "sample_bugfix_pass1.grade.log").read_text(encoding="utf-8")
+            self.assertIn("Failed to stage grading directory for timeout diagnostic: disk full", stage_grade_log)
+
+    def test_timeout_and_budget_estimated_tokens_and_costs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+
+            cases = [
+                ("timeout_no_usage", "agent_timeout_stream_cut", [], "timeout", 23, True, 0.000023),
+                ("timeout_zero_out", "agent_timeout_stream_cut_zero", [], "timeout", 23, True, 0.000023),
+                ("budget_zero_out", "agent_budget_stream_cut", ["--max-tokens", "200"], "budget", 23, True, 0.000023),
+                ("error_no_estimate", "agent_error_stream_cut", [], "error", 0, False, 0.0),
+            ]
+            for label, mode, extra, expected_status, expected_out, expected_est, expected_cost_out in cases:
+                with self.subTest(label=label):
+                    case_dir = root / label
+                    case_dir.mkdir()
+                    results_csv = case_dir / "results.csv"
+                    proc = self._run_cli(
+                        [
+                            "--passes",
+                            "1",
+                            "--timeout",
+                            "1" if expected_status == "timeout" else "10",
+                            *extra,
+                            "--results",
+                            str(results_csv),
+                            "--setups-dir",
+                            str(setups_dir),
+                            "--tasks-dir",
+                            str(tasks_dir),
+                        ],
+                        case_dir,
+                        env_overrides={
+                            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                            "EVAL_API_KEY": "dummy-secret",
+                            "EVAL_PRICE_INPUT": "1.0",
+                            "EVAL_PRICE_OUTPUT": "1.0",
+                            "FAKE_DOCKER_MODE": mode,
+                            "FAKE_DOCKER_GRADE_MODE": "normal",
+                        },
+                    )
+                    expected_rc = 1 if expected_status == "error" else 0
+                    self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
+                    rows, _ = eval_runner.load_results(results_csv)
+                    self.assertEqual(len(rows), 1)
+                    row = rows[0]
+                    self.assertEqual(row.status, expected_status)
+                    self.assertEqual(row.output_tokens, expected_out)
+                    self.assertIs(row.tokens_estimated, expected_est)
+                    self.assertAlmostEqual(row.cost_output_usd or 0.0, expected_cost_out, places=10)
+                    if expected_status != "timeout":
+                        self.assertIsNone(row.correct_at_timeout)
+
+    def test_content_filter_variants_log_and_console(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _install_fake_docker(bin_dir)
+            setups_dir, tasks_dir = _create_workspace_fixtures(root)
+            shutil.rmtree(setups_dir / "custom")
+
+            for mode in (
+                "agent_content_filter",
+                "agent_content_filter_openrouter",
+                "agent_content_filter_fallback",
+            ):
+                with self.subTest(mode=mode):
+                    case_dir = root / mode
+                    case_dir.mkdir()
+                    results_csv = case_dir / "results.csv"
+                    proc = self._run_cli(
+                        [
+                            "--passes",
+                            "1",
+                            "--results",
+                            str(results_csv),
+                            "--setups-dir",
+                            str(setups_dir),
+                            "--tasks-dir",
+                            str(tasks_dir),
+                        ],
+                        case_dir,
+                        env_overrides={
+                            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                            "EVAL_API_KEY": "dummy-secret",
+                            "FAKE_DOCKER_MODE": mode,
+                        },
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertIn("  -> error: provider content filter (", proc.stdout)
+                    stderr_log = (case_dir / "logs" / "stock-pi" / "sample_bugfix_pass1.stderr.log").read_text(encoding="utf-8")
+                    self.assertIn("[eval_runner] provider content filter", stderr_log)
+                    rows, _ = eval_runner.load_results(results_csv)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0].status, "error")
+                    self.assertIsNone(rows[0].correct_at_timeout)
+                    self.assertFalse(rows[0].tokens_estimated)
 
     def test_grade_timeout_marks_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1099,7 +1386,7 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             csv_text = (root / "results.csv").read_text(encoding="utf-8")
             self.assertIn(",error,", csv_text)
-            self.assertTrue(csv_text.splitlines()[-1].endswith(",,,,"))
+            self.assertTrue(csv_text.splitlines()[-1].endswith(",,,,,,false"))
             calls = [json.loads(line)["args"] for line in docker_log.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(c[0] == "kill" and "hook" in c[1] for c in calls))
 

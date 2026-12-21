@@ -80,7 +80,11 @@ CSV_COLUMNS = [
     "lines_deleted",
     "files_changed",
     "tests_touched",
+    "correct_at_timeout",
+    "tokens_estimated",
 ]
+CSV_COLUMNS_21 = CSV_COLUMNS[:21]
+CSV_COLUMNS_20 = CSV_COLUMNS[:20]
 CSV_COLUMNS_16 = CSV_COLUMNS[:16]
 CSV_COLUMNS_15 = CSV_COLUMNS[:15]
 CSV_COLUMNS_13 = CSV_COLUMNS[:13]
@@ -92,6 +96,7 @@ DIFF_COMPARE_CHUNK_BYTES = 64 * 1024
 
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
 VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
+CONTENT_FILTER_DETAIL = "provider content filter"
 WILSON_Z_95 = 1.959964
 
 
@@ -142,6 +147,9 @@ class ResultRow:
     lines_deleted: Optional[int] = None
     files_changed: Optional[int] = None
     tests_touched: Optional[bool] = None
+    correct_at_timeout: Optional[bool] = None
+    tokens_estimated: bool = False
+    error_detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -168,6 +176,9 @@ class UsageSummary:
     agent_settled_aborted: bool
     auto_retry_failed: bool
     compactions: int = 0
+    estimated_partial_output_tokens: int = 0
+    final_raw_stop_reason: Optional[str] = None
+    final_error_message: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -951,7 +962,7 @@ def compute_diff_metrics(pristine_dir: Path, workspace_dir: Path) -> DiffMetrics
 
 
 def _parse_csv_row(fields: list[str]) -> ResultRow:
-    if len(fields) not in (8, 11, 13, 15, 16, 20):
+    if len(fields) not in (8, 11, 13, 15, 16, 20, 21, 22):
         raise ValueError(f"Unexpected column count {len(fields)}")
 
     setup = fields[0]
@@ -1013,7 +1024,7 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
     lines_deleted: Optional[int] = None
     files_changed: Optional[int] = None
     tests_touched: Optional[bool] = None
-    if len(fields) == 20:
+    if len(fields) >= 20:
         diff_raw = [fields[16].strip(), fields[17].strip(), fields[18].strip(), fields[19].strip()]
         if all(part == "" for part in diff_raw):
             pass
@@ -1031,6 +1042,23 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
             if tt_raw not in ("true", "false"):
                 raise ValueError(f"Invalid tests_touched value: {diff_raw[3]}")
             tests_touched = tt_raw == "true"
+
+    correct_at_timeout: Optional[bool] = None
+    if len(fields) >= 21:
+        cat_raw = fields[20].strip().lower()
+        if cat_raw == "":
+            correct_at_timeout = None
+        elif cat_raw in ("true", "false"):
+            correct_at_timeout = cat_raw == "true"
+        else:
+            raise ValueError(f"Invalid correct_at_timeout value: {fields[20]}")
+
+    tokens_estimated = False
+    if len(fields) == 22:
+        te_raw = fields[21].strip().lower()
+        if te_raw not in ("true", "false"):
+            raise ValueError(f"Invalid tokens_estimated value: {fields[21]}")
+        tokens_estimated = te_raw == "true"
 
     return ResultRow(
         setup=setup,
@@ -1053,13 +1081,15 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         lines_deleted=lines_deleted,
         files_changed=files_changed,
         tests_touched=tests_touched,
+        correct_at_timeout=correct_at_timeout,
+        tokens_estimated=tokens_estimated,
     )
 
 
 def load_results(
     results_path: Path,
 ) -> tuple[list[ResultRow], set[tuple[str, str, int]]]:
-    """Load results CSV, tolerating 8-column legacy rows and a torn last line."""
+    """Load results CSV, tolerating legacy widths and a torn last line."""
     rows, completed_keys, _ = _read_results_with_status(results_path)
     return rows, completed_keys
 
@@ -1081,6 +1111,8 @@ def _read_results_with_status(
     first_row = parsed_csv[0]
     if first_row in (
         CSV_COLUMNS,
+        CSV_COLUMNS_21,
+        CSV_COLUMNS_20,
         CSV_COLUMNS_16,
         CSV_COLUMNS_15,
         CSV_COLUMNS_13,
@@ -1143,6 +1175,8 @@ def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
         "" if row.lines_deleted is None else str(row.lines_deleted),
         "" if row.files_changed is None else str(row.files_changed),
         "" if row.tests_touched is None else ("true" if row.tests_touched else "false"),
+        "" if row.correct_at_timeout is None else ("true" if row.correct_at_timeout else "false"),
+        "true" if row.tokens_estimated else "false",
     ]
 
 
@@ -1204,9 +1238,14 @@ class EventStreamAccumulator:
         self._in_assistant = False
         self._current_usage: Optional[dict[str, Any]] = None
         self._current_stop_reason: Optional[str] = None
+        self._current_raw_stop_reason: Optional[str] = None
+        self._current_error_message: Optional[str] = None
+        self._current_streamed_chars = 0
         self._assistant_usages: list[dict[str, Any]] = []
         self._committed_total_tokens = 0
         self._final_stop_reason: Optional[str] = None
+        self._final_raw_stop_reason: Optional[str] = None
+        self._final_error_message: Optional[str] = None
         self._saw_agent_settled = False
         self._agent_settled_aborted = False
         self._auto_retry_failed = False
@@ -1221,9 +1260,14 @@ class EventStreamAccumulator:
                 )
             if self._current_stop_reason is not None:
                 self._final_stop_reason = self._current_stop_reason
+                self._final_raw_stop_reason = self._current_raw_stop_reason
+                self._final_error_message = self._current_error_message
             self._in_assistant = False
             self._current_usage = None
             self._current_stop_reason = None
+            self._current_raw_stop_reason = None
+            self._current_error_message = None
+            self._current_streamed_chars = 0
 
     def running_total_tokens(self) -> int:
         """Return totalTokens across committed messages plus newest partial usage."""
@@ -1258,6 +1302,14 @@ class EventStreamAccumulator:
                     self._current_stop_reason = (
                         stop_reason if isinstance(stop_reason, str) else None
                     )
+                    raw_stop_reason = msg.get("rawStopReason")
+                    self._current_raw_stop_reason = (
+                        raw_stop_reason if isinstance(raw_stop_reason, str) else None
+                    )
+                    error_message = msg.get("errorMessage")
+                    self._current_error_message = (
+                        error_message if isinstance(error_message, str) else None
+                    )
                 elif self._in_assistant:
                     self._finalize_current()
         elif etype == "message_update":
@@ -1265,6 +1317,13 @@ class EventStreamAccumulator:
             if isinstance(usage, dict):
                 self._in_assistant = True
                 self._current_usage = usage
+            ame = event.get("assistantMessageEvent")
+            if isinstance(ame, dict):
+                ame_type = ame.get("type")
+                delta = ame.get("delta")
+                if ame_type in ("text_delta", "thinking_delta") and isinstance(delta, str):
+                    self._in_assistant = True
+                    self._current_streamed_chars += len(delta)
         elif etype == "message_end":
             msg = event.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -1274,6 +1333,12 @@ class EventStreamAccumulator:
                 stop_reason = msg.get("stopReason")
                 if isinstance(stop_reason, str):
                     self._current_stop_reason = stop_reason
+                raw_stop_reason = msg.get("rawStopReason")
+                if isinstance(raw_stop_reason, str):
+                    self._current_raw_stop_reason = raw_stop_reason
+                error_message = msg.get("errorMessage")
+                if isinstance(error_message, str):
+                    self._current_error_message = error_message
                 self._in_assistant = True
                 self._finalize_current()
             elif self._in_assistant:
@@ -1291,6 +1356,16 @@ class EventStreamAccumulator:
 
     def finalize(self) -> UsageSummary:
         """Finalize any open assistant message and return the aggregated summary."""
+        estimated_partial_output_tokens = 0
+        if (
+            self._in_assistant
+            and self._current_streamed_chars > 0
+            and (
+                not isinstance(self._current_usage, dict)
+                or _int_field(self._current_usage, "output") == 0
+            )
+        ):
+            estimated_partial_output_tokens = (self._current_streamed_chars + 3) // 4
         self._finalize_current()
         input_tokens = sum(_int_field(u, "input") for u in self._assistant_usages)
         output_tokens = sum(_int_field(u, "output") for u in self._assistant_usages)
@@ -1322,6 +1397,9 @@ class EventStreamAccumulator:
             agent_settled_aborted=self._agent_settled_aborted,
             auto_retry_failed=self._auto_retry_failed,
             compactions=self._compactions,
+            estimated_partial_output_tokens=estimated_partial_output_tokens,
+            final_raw_stop_reason=self._final_raw_stop_reason,
+            final_error_message=self._final_error_message,
         )
 
 
@@ -1369,6 +1447,35 @@ def classify_grade_outcome(timed_out: bool, returncode: int) -> str:
     return "error"
 
 
+def classify_timeout_grade_outcome(timed_out: bool, returncode: int) -> Optional[bool]:
+    """Map timeout diagnostic grading termination to True, False, or None."""
+    if timed_out:
+        return None
+    if returncode == 0:
+        return True
+    if returncode == 1:
+        return False
+    return None
+
+
+def classify_error_detail(usage: UsageSummary) -> Optional[str]:
+    """Return a readable error detail when provider signals match, else None."""
+    if usage.final_stop_reason != "error":
+        return None
+    raw_reason = usage.final_raw_stop_reason
+    if raw_reason:
+        if raw_reason == "content_filter" or raw_reason.startswith("content_filter."):
+            return CONTENT_FILTER_DETAIL
+        return None
+    error_msg = usage.final_error_message
+    if error_msg and (
+        error_msg == "Provider finish_reason: content_filter"
+        or error_msg.startswith("Provider finish_reason: content_filter (")
+    ):
+        return CONTENT_FILTER_DETAIL
+    return None
+
+
 def wilson_interval_95(passed: int, total: int) -> Optional[tuple[float, float]]:
     """Return the 95 % Wilson score interval in percentage points, or None if total <= 0."""
     if total <= 0:
@@ -1388,21 +1495,32 @@ def _format_per_task_lines(rows: Sequence[ResultRow]) -> list[str]:
     """Build per-task passed-run summary lines in task order."""
     tasks = sorted({row.task for row in rows})
     by_task: dict[str, dict[str, list[int]]] = {task: {} for task in tasks}
+    timeouts_by_task: dict[str, dict[str, list[int]]] = {task: {} for task in tasks}
     for row in rows:
         if row.status in COMPLETED_STATUSES:
             counts = by_task[row.task].setdefault(row.setup, [0, 0])
             counts[1] += 1
             if row.status == "passed":
                 counts[0] += 1
+            if row.status == "timeout":
+                t_counts = timeouts_by_task[row.task].setdefault(row.setup, [0, 0])
+                t_counts[0] += 1
+                if row.correct_at_timeout is True:
+                    t_counts[1] += 1
 
     lines: list[str] = []
     for task in tasks:
         setup_counts = by_task[task]
+        task_timeouts = timeouts_by_task[task]
         if not setup_counts:
             lines.append(f"- {task}: no completed runs")
         elif len(setup_counts) == 1:
             setup, (passed, total) = next(iter(setup_counts.items()))
-            lines.append(f"- {task}: passed {passed}/{total} ({setup})")
+            line = f"- {task}: passed {passed}/{total} ({setup})"
+            if setup in task_timeouts:
+                t_total, t_correct = task_timeouts[setup]
+                line += f"; time-limited {t_total}, of which correct {t_correct}"
+            lines.append(line)
         else:
             ordered = sorted(
                 setup_counts.items(),
@@ -1410,10 +1528,14 @@ def _format_per_task_lines(rows: Sequence[ResultRow]) -> list[str]:
             )
             low_setup, (low_passed, low_total) = ordered[0]
             high_setup, (high_passed, high_total) = ordered[-1]
-            lines.append(
+            line = (
                 f"- {task}: passed {low_passed}/{low_total} ({low_setup}) "
                 f"to {high_passed}/{high_total} ({high_setup})"
             )
+            for setup in sorted(task_timeouts):
+                t_total, t_correct = task_timeouts[setup]
+                line += f"; time-limited {t_total}, of which correct {t_correct} ({setup})"
+            lines.append(line)
     return lines
 
 
@@ -2508,6 +2630,86 @@ def _run_container_streaming(
     return returncode, timed_out, duration, collected
 
 
+@dataclass(frozen=True)
+class _GradeRunResult:
+    """Outcome of staging the workspace and running the grading container."""
+
+    staged: bool
+    returncode: int
+    timed_out: bool
+    staging_error: Optional[Exception] = None
+
+
+def _append_log_note(log_path: Path, text: str, secret: Optional[str]) -> None:
+    """Append a scrubbed runner note on its own line to a log file."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = ""
+    if log_path.exists() and log_path.stat().st_size > 0:
+        with log_path.open("rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            if rf.read(1) != b"\n":
+                prefix = "\n"
+    cleaned = scrub_secret(text, secret)
+    with log_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"{prefix}{cleaned}\n")
+
+
+def _stage_and_run_grade(
+    *,
+    spec: RunSpec,
+    task_dir: Path,
+    workspace_dir: Path,
+    grade_dir: Path,
+    grade_log: Path,
+    setup_logs_dir: Path,
+    image: str,
+    grade_timeout_sec: int,
+    api_key: str,
+    tracker: ActiveContainerTracker,
+    pids_limit: int,
+    memory: Optional[str],
+    cpus: Optional[str],
+) -> _GradeRunResult:
+    """Stage workspace and hidden tests (preserving symlinks) and run grading."""
+    try:
+        grade_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(workspace_dir, grade_dir / "repo", symlinks=True)
+        shutil.copytree(task_dir / "tests", grade_dir / "tests", symlinks=True)
+        shutil.copy2(task_dir / "test_hidden.sh", grade_dir / "test_hidden.sh")
+    except (OSError, shutil.Error) as exc:
+        return _GradeRunResult(
+            staged=False, returncode=-1, timed_out=False, staging_error=exc
+        )
+
+    grade_name = make_container_name("grade", spec.setup, spec.task, spec.pass_num)
+    grade_cmd = build_grade_command(
+        grade_name,
+        grade_dir,
+        image,
+        pids_limit=pids_limit,
+        memory=memory,
+        cpus=cpus,
+    )
+    grade_err_tmp = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.grade.stderr.tmp"
+    grade_rc, grade_timed_out, _, _ = _run_container_streaming(
+        grade_cmd,
+        grade_name,
+        grade_log,
+        grade_err_tmp,
+        timeout_sec=grade_timeout_sec,
+        secret=api_key,
+        tracker=tracker,
+        collect_stdout=False,
+    )
+    if grade_err_tmp.exists():
+        err_text = grade_err_tmp.read_text(encoding="utf-8", errors="replace")
+        if err_text:
+            with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
+                gf.write(err_text)
+        grade_err_tmp.unlink(missing_ok=True)
+    return _GradeRunResult(staged=True, returncode=grade_rc, timed_out=grade_timed_out)
+
+
 def execute_single_run(
     spec: RunSpec,
     *,
@@ -2675,13 +2877,6 @@ def execute_single_run(
             )
 
         usage = parse_jsonl_events(stdout_lines)
-        cost_in, cost_out = compute_run_costs(
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            pricing,
-        )
         agent_failure_status = classify_agent_outcome(
             agent_timed_out,
             agent_rc,
@@ -2689,7 +2884,59 @@ def execute_single_run(
             budget_exceeded=budget_exceeded.is_set(),
             min_compactions=min_compactions,
         )
-        if agent_failure_status is not None:
+        tokens_estimated = (
+            agent_failure_status in ("timeout", "budget")
+            and usage.estimated_partial_output_tokens > 0
+        )
+        output_tokens = usage.output_tokens + (
+            usage.estimated_partial_output_tokens if tokens_estimated else 0
+        )
+        cost_in, cost_out = compute_run_costs(
+            usage.input_tokens,
+            output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            pricing,
+        )
+        if agent_failure_status == "timeout":
+            grade_res = _stage_and_run_grade(
+                spec=spec,
+                task_dir=task_dir,
+                workspace_dir=workspace_dir,
+                grade_dir=grade_dir,
+                grade_log=grade_log,
+                setup_logs_dir=setup_logs_dir,
+                image=image,
+                grade_timeout_sec=grade_timeout_sec,
+                api_key=api_key,
+                tracker=tracker,
+                pids_limit=pids_limit,
+                memory=memory,
+                cpus=cpus,
+            )
+            if not grade_res.staged:
+                correct_at_timeout: Optional[bool] = None
+                _append_log_note(
+                    grade_log,
+                    f"[eval_runner] Failed to stage grading directory for timeout diagnostic: {grade_res.staging_error}",
+                    api_key,
+                )
+            else:
+                correct_at_timeout = classify_timeout_grade_outcome(
+                    grade_res.timed_out, grade_res.returncode
+                )
+                if grade_res.timed_out:
+                    _append_log_note(
+                        grade_log,
+                        f"[eval_runner] Grading timed out after {grade_timeout_sec}s (timeout diagnostic left empty)",
+                        api_key,
+                    )
+                elif correct_at_timeout is None:
+                    _append_log_note(
+                        grade_log,
+                        f"[eval_runner] Timeout diagnostic grading exited with code {grade_res.returncode} (left empty)",
+                        api_key,
+                    )
             return ResultRow(
                 setup=spec.setup,
                 task=spec.task,
@@ -2697,7 +2944,36 @@ def execute_single_run(
                 passed=False,
                 duration_sec=duration_sec,
                 input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
+                output_tokens=output_tokens,
+                status="timeout",
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                first_prompt_tokens=usage.first_prompt_tokens,
+                cost_input_usd=cost_in,
+                cost_output_usd=cost_out,
+                model=model_id,
+                pi_version=pi_version,
+                compactions=usage.compactions,
+                correct_at_timeout=correct_at_timeout,
+                tokens_estimated=tokens_estimated,
+            )
+
+        if agent_failure_status is not None:
+            error_detail = (
+                classify_error_detail(usage) or ""
+                if agent_failure_status == "error"
+                else ""
+            )
+            if error_detail:
+                _append_log_note(stderr_log, f"[eval_runner] {error_detail}", api_key)
+            return ResultRow(
+                setup=spec.setup,
+                task=spec.task,
+                pass_num=spec.pass_num,
+                passed=False,
+                duration_sec=duration_sec,
+                input_tokens=usage.input_tokens,
+                output_tokens=output_tokens,
                 status=agent_failure_status,
                 cache_read_tokens=usage.cache_read_tokens,
                 cache_write_tokens=usage.cache_write_tokens,
@@ -2707,22 +2983,19 @@ def execute_single_run(
                 model=model_id,
                 pi_version=pi_version,
                 compactions=usage.compactions,
+                correct_at_timeout=None,
+                tokens_estimated=tokens_estimated,
+                error_detail=error_detail,
             )
 
         try:
             diff_metrics = compute_diff_metrics(task_dir / "repo", workspace_dir)
-            grade_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(workspace_dir, grade_dir / "repo", symlinks=True)
-            shutil.copytree(task_dir / "tests", grade_dir / "tests", symlinks=True)
-            shutil.copy2(task_dir / "test_hidden.sh", grade_dir / "test_hidden.sh")
         except (OSError, shutil.Error) as exc:
-            with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
-                gf.write(
-                    scrub_secret(
-                        f"[eval_runner] Failed to stage grading directory: {exc}\n",
-                        api_key,
-                    )
-                )
+            _append_log_note(
+                grade_log,
+                f"[eval_runner] Failed to stage grading directory: {exc}",
+                api_key,
+            )
             return ResultRow(
                 setup=spec.setup,
                 task=spec.task,
@@ -2730,7 +3003,7 @@ def execute_single_run(
                 passed=False,
                 duration_sec=duration_sec,
                 input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
+                output_tokens=output_tokens,
                 status="error",
                 cache_read_tokens=usage.cache_read_tokens,
                 cache_write_tokens=usage.cache_write_tokens,
@@ -2742,38 +3015,54 @@ def execute_single_run(
                 compactions=usage.compactions,
             )
 
-        grade_name = make_container_name("grade", spec.setup, spec.task, spec.pass_num)
-        grade_cmd = build_grade_command(
-            grade_name,
-            grade_dir,
-            image,
+        grade_res = _stage_and_run_grade(
+            spec=spec,
+            task_dir=task_dir,
+            workspace_dir=workspace_dir,
+            grade_dir=grade_dir,
+            grade_log=grade_log,
+            setup_logs_dir=setup_logs_dir,
+            image=image,
+            grade_timeout_sec=grade_timeout_sec,
+            api_key=api_key,
+            tracker=tracker,
             pids_limit=pids_limit,
             memory=memory,
             cpus=cpus,
         )
-        grade_err_tmp = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.grade.stderr.tmp"
-        grade_rc, grade_timed_out, _, _ = _run_container_streaming(
-            grade_cmd,
-            grade_name,
-            grade_log,
-            grade_err_tmp,
-            timeout_sec=grade_timeout_sec,
-            secret=api_key,
-            tracker=tracker,
-            collect_stdout=False,
-        )
-        if grade_err_tmp.exists():
-            err_text = grade_err_tmp.read_text(encoding="utf-8", errors="replace")
-            if err_text:
-                with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
-                    gf.write(err_text)
-            grade_err_tmp.unlink(missing_ok=True)
+        if not grade_res.staged:
+            _append_log_note(
+                grade_log,
+                f"[eval_runner] Failed to stage grading directory: {grade_res.staging_error}",
+                api_key,
+            )
+            return ResultRow(
+                setup=spec.setup,
+                task=spec.task,
+                pass_num=spec.pass_num,
+                passed=False,
+                duration_sec=duration_sec,
+                input_tokens=usage.input_tokens,
+                output_tokens=output_tokens,
+                status="error",
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                first_prompt_tokens=usage.first_prompt_tokens,
+                cost_input_usd=cost_in,
+                cost_output_usd=cost_out,
+                model=model_id,
+                pi_version=pi_version,
+                compactions=usage.compactions,
+            )
 
-        if grade_timed_out:
-            with grade_log.open("a", encoding="utf-8", newline="\n") as gf:
-                gf.write(f"\n[eval_runner] Grading timed out after {grade_timeout_sec}s\n")
+        if grade_res.timed_out:
+            _append_log_note(
+                grade_log,
+                f"[eval_runner] Grading timed out after {grade_timeout_sec}s",
+                api_key,
+            )
 
-        final_status = classify_grade_outcome(grade_timed_out, grade_rc)
+        final_status = classify_grade_outcome(grade_res.timed_out, grade_res.returncode)
         is_error = final_status == "error"
         return ResultRow(
             setup=spec.setup,
@@ -2782,7 +3071,7 @@ def execute_single_run(
             passed=(final_status == "passed"),
             duration_sec=duration_sec,
             input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
+            output_tokens=output_tokens,
             status=final_status,
             cache_read_tokens=usage.cache_read_tokens,
             cache_write_tokens=usage.cache_write_tokens,
@@ -2796,6 +3085,8 @@ def execute_single_run(
             lines_deleted=None if is_error else diff_metrics.lines_deleted,
             files_changed=None if is_error else diff_metrics.files_changed,
             tests_touched=None if is_error else diff_metrics.tests_touched,
+            correct_at_timeout=None,
+            tokens_estimated=False,
         )
     finally:
         if keep_workdirs:
@@ -3660,8 +3951,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 existing_rows.append(row)
                 if row.status == "error":
                     had_error = True
+                status_label = (
+                    f"{row.status}: {row.error_detail}" if row.error_detail else row.status
+                )
                 print(
-                    f"  -> {row.status} ({row.duration_sec:.1f}s, "
+                    f"  -> {status_label} ({row.duration_sec:.1f}s, "
                     f"in={row.input_tokens}, out={row.output_tokens})",
                     flush=True,
                 )
