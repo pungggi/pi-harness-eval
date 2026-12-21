@@ -6,6 +6,14 @@ beyond the repository itself.
 
 ## [0.3.0] - Unreleased
 
+Official run on commit `fd6fac0` (E2E Eval workflow run 50890618770 in this
+repository): `stock-pi` passed 2 of 3 tasks (66.7 %, 95 % Wilson interval 20.8
+to 93.9). `task_03_compaction_recall` timed out at 600 s after 5 completed
+compactions; its last request returned no output for 5 minutes and 49 seconds,
+while a job of another evaluation used the second slot until 20:39:21 UTC.
+Every request went through the proxy. A timeout row is a measured outcome
+(D30).
+
 ### Added
 
 - **Internal-network reverse proxy (`docker/eval-proxy.mjs`)**: Node built-in HTTP/HTTPS proxy copied into `/usr/local/bin/eval-proxy.mjs` with zero external dependencies. It binds strictly to its internal-network IPv4 address, allows only exact inference routes (`POST <base>/chat/completions`, `POST <base>/responses`, `POST <base>/messages`, `GET <base>/models`), strips hop-by-hop, `Connection`-listed, and credential headers in both directions, injects the real `Authorization: Bearer` header upstream, streams responses unbuffered with configurable idle timeout (`EVAL_PROXY_IDLE_TIMEOUT_SEC`, default `120` s), destroys sockets on `CONNECT`, `Upgrade`, and mid-stream failures, and logs sanitized, body-free, key-free access lines.

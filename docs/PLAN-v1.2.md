@@ -38,6 +38,19 @@ Not in 0.3.0: a warm-repo track (roadmap item 10), a cost cap.
 5. Only then `v1.2` is fast-forwarded to `main` with the dated `CHANGELOG.md`
    entry for 0.3.0. Versions are tagged by the maintainer; nothing is published.
 
+**Gate of the official run (amended on 2026-12-21).** The run passes when no
+row has status `error` or `invalid`, at least one row has status `passed`, and
+the harness evidence is clean: every request went through the proxy, no log
+contains the key, and no retry or `stopReason` error event appears. A `timeout`
+row is a valid measured outcome; the `Timeouts` column exists for it.
+
+Under the single-concurrency flat-rate slot the model's long prose replies make
+timeouts stochastic, so a timeout says nothing about the setup. The maintainer
+decided this amendment after the first official run of `v1.2` (E2E Eval
+workflow run 50890618770), where `task_03_compaction_recall` timed out at 600 s
+after 5 completed compactions. Before the amendment the gate demanded a
+`passed` or `failed` status for every row. See D30 in `docs/DEVIATIONS.md`.
+
 ## 4. Contracts
 
 The security design fills in the details of 4.1 to 4.3. These points are fixed.
@@ -115,6 +128,7 @@ The security design fills in the details of 4.1 to 4.3. These points are fixed.
 | S2 | Code waits for the `v1.1` fast-forward | The official v1.1 run must see exactly the reviewed commit |
 | S3 | Diff metrics use the standard library, not git | The runner must not depend on host tools |
 | S4 | Diff metrics are empty for `timeout`, `budget` and `error` | An unfinished or broken run has no meaningful diff |
+| S5 | The official-run gate accepts a `timeout` row when the harness evidence is clean (amended 2026-12-21, D30) | Timeouts are stochastic on the single-concurrency slot; the harness evidence decides whether a run is valid |
 
 ## 6. Definition of Done for 0.3.0
 

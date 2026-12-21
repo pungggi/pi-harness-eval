@@ -353,3 +353,26 @@ Additions found during implementation are merged into this list.
   waivers from accumulating silently.
 - **Evidence**: `docs/DESIGN-security.md` sections 7 and 9; documented in
   `README.md` under `Reviewing a submission`.
+
+## D30: The official-run gate accepts a timeout row
+
+- **What**: an official run passes its gate when no row has status `error` or
+  `invalid`, at least one row has status `passed`, and the harness evidence is
+  clean: every request went through the proxy (its scrubbed access log shows
+  only status `200` on the chat completions route), no log contains the key,
+  and the event logs contain no retry and no `stopReason` `error` or
+  `aborted`. A `timeout` row is a valid measured outcome and does not fail the
+  gate.
+- **Why**: maintainer decision of 2026-12-21, taken after the first official
+  run of `v1.2` (E2E Eval workflow run 50890618770 in this repository).
+  `task_03_compaction_recall` timed out at 600 s after 5 completed compactions
+  and 44 tool calls; its last request returned no output for 5 minutes and
+  49 seconds until the kill, while a job of another evaluation used the second
+  slot until 20:39:21 UTC. On a single-concurrency flat-rate slot the model's
+  long prose replies make timeouts stochastic, so a timeout is a property of
+  the slot as much as of the setup. The `Timeouts` column and the per-task
+  lines report it.
+- **Evidence**: the proxy access log of that run lists 63 requests, all with
+  status `200`; the three event logs contain no retry and no error stop;
+  `results.csv` has two `passed` rows and one `timeout` row. The earlier gate
+  text demanded `passed` or `failed` for every row.
