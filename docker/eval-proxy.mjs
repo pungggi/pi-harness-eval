@@ -11,11 +11,38 @@ const DEFAULT_IDLE_TIMEOUT_SEC = 120;
 const HEADERS_TIMEOUT_MS = 30_000;
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 const MAX_LOG_PATH_LEN = 120;
+const MAX_PIN_BYTES = 64 * 1024 * 1024;
+const MAX_LOG_VALUE_LEN = 40;
+const MAX_LOG_SETUP_LEN = 60;
+const SETUP_HEADER = "x-eval-setup";
+// Fields the runner pins for every chat completion: a value is enforced (added when
+// missing, replaced when different), null means the field must be absent.
+const PINNED_FIELDS = ["model", "reasoning_effort", "thinking", "temperature", "top_p", "max_tokens"];
+// Other names for the output limit on chat completion APIs: only the pinned one survives.
+const MAX_FIELD_NAMES = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+// Sampling knobs that no pinned request carries: always removed when a setup sends them.
+const STRIP_ONLY_FIELDS = [
+  "reasoning",
+  "enable_thinking",
+  "thinking_token_budget",
+  "chat_template_kwargs",
+  "frequency_penalty",
+  "presence_penalty",
+  "stop",
+  "seed",
+  "n",
+  "logprobs",
+  "top_logprobs",
+  "logit_bias",
+  "top_k",
+  "min_p",
+];
 
 const MODE = process.env.EVAL_PROXY_MODE || "proxy";
 const CAPTURE_DIR = process.env.EVAL_CAPTURE_DIR || "/capture";
 const API_KEY = process.env.EVAL_API_KEY || "";
 const UPSTREAM_RAW = process.env.EVAL_UPSTREAM_URL || "";
+const PIN_RAW = process.env.EVAL_PIN || "";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -37,7 +64,7 @@ const CREDENTIAL_HEADERS = new Set([
   "anthropic-auth-token",
 ]);
 
-const STRIP_REQ_ONLY = new Set(["host", ...CREDENTIAL_HEADERS]);
+const STRIP_REQ_ONLY = new Set(["host", SETUP_HEADER, ...CREDENTIAL_HEADERS]);
 const STRIP_RES_ONLY = new Set(CREDENTIAL_HEADERS);
 const CLOSE_ON_ERROR_STATUS = new Set([403, 413, 502, 504]);
 
@@ -171,6 +198,188 @@ function logStart(method, reqPath) {
   process.stderr.write(
     `${new Date().toISOString()} ${sanitizeLogMethod(method)} ${sanitizeLogPath(reqPath)} START\n`,
   );
+}
+
+function sanitizeLogSetup(headers) {
+  const raw = headers[SETUP_HEADER];
+  const one = Array.isArray(raw) ? raw[0] : raw;
+  const clean = String(one || "").replace(/[^A-Za-z0-9._-]/g, "?").slice(0, MAX_LOG_SETUP_LEN);
+  if (API_KEY) {
+    return clean.split(API_KEY).join("[REDACTED]") || "-";
+  }
+  return clean || "-";
+}
+
+function formatLogValue(value) {
+  if (value === undefined) {
+    return "<absent>";
+  }
+  let text;
+  try {
+    text = String(JSON.stringify(value) ?? value);
+  } catch {
+    text = "[unserializable]";
+  }
+  text = text.replace(/[\x00-\x1f\x7f]/g, "?");
+  if (API_KEY) {
+    text = text.split(API_KEY).join("[REDACTED]");
+  }
+  return text.slice(0, MAX_LOG_VALUE_LEN);
+}
+
+function logRewrite(setup, rewrite) {
+  process.stderr.write(
+    `${new Date().toISOString()} REWRITE setup=${setup} field=${rewrite.field} old=${formatLogValue(rewrite.old)} new=${formatLogValue(rewrite.new)}\n`,
+  );
+}
+
+function parsePin(raw) {
+  if (!raw || !raw.trim()) {
+    return null;
+  }
+  let doc;
+  try {
+    doc = JSON.parse(raw);
+  } catch {
+    throw new Error("EVAL_PIN must be a JSON object");
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error("EVAL_PIN must be a JSON object");
+  }
+  if (typeof doc.model !== "string" || !doc.model) {
+    throw new Error("EVAL_PIN must define a model string");
+  }
+  for (const field of PINNED_FIELDS) {
+    const value = doc[field];
+    if (value === null || value === undefined) {
+      doc[field] = null;
+    } else if (field === "max_tokens" && !Number.isInteger(value)) {
+      throw new Error(`EVAL_PIN field ${field} must be an integer or null`);
+    } else if ((field === "model" || field === "reasoning_effort") && typeof value !== "string") {
+      throw new Error(`EVAL_PIN field ${field} must be a string or null`);
+    } else if ((field === "temperature" || field === "top_p") && typeof value !== "number") {
+      throw new Error(`EVAL_PIN field ${field} must be a number or null`);
+    } else if (field === "thinking" && (typeof value !== "object" || Array.isArray(value))) {
+      throw new Error(`EVAL_PIN field ${field} must be an object or null`);
+    }
+  }
+  return doc;
+}
+
+function sameJson(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// Rewrite a chat completion body in place and return the list of rewrites.
+// `new` is undefined when the field was removed.
+function pinCompletionBody(body, pin) {
+  const rewrites = [];
+  const apply = (field, wanted) => {
+    const has = Object.prototype.hasOwnProperty.call(body, field);
+    const current = has ? body[field] : undefined;
+    if (wanted === null || wanted === undefined) {
+      if (has) {
+        delete body[field];
+        rewrites.push({ field, old: current, new: undefined });
+      }
+      return;
+    }
+    if (!has || !sameJson(current, wanted)) {
+      body[field] = wanted;
+      rewrites.push({ field, old: current, new: wanted });
+    }
+  };
+  const maxField = pin.max_tokens_field === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens";
+  for (const field of PINNED_FIELDS) {
+    apply(field === "max_tokens" ? maxField : field, pin[field]);
+  }
+  for (const field of [...MAX_FIELD_NAMES, ...STRIP_ONLY_FIELDS]) {
+    if (field !== maxField) {
+      apply(field, null);
+    }
+  }
+  return rewrites;
+}
+
+// Read the whole request, pin it when it is a chat completion, then continue.
+function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done) {
+  const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") {
+    req.resume();
+    sendJson(res, 415, { error: "compressed request bodies are not supported" }, method, normalizedPath, startMs, logOnce);
+    return;
+  }
+  const setup = sanitizeLogSetup(req.headers);
+  const chunks = [];
+  let totalBytes = 0;
+  let finished = false;
+
+  const fail = (status, message) => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    chunks.length = 0;
+    req.pause();
+    sendJson(res, status, { error: message }, method, normalizedPath, startMs, logOnce, () => {
+      if (!req.destroyed) {
+        req.destroy();
+      }
+    });
+  };
+
+  req.on("data", (chunk) => {
+    if (finished) {
+      return;
+    }
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_PIN_BYTES) {
+      fail(413, "request body too large");
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on("error", () => {
+    if (!finished && !res.writableEnded) {
+      finished = true;
+      res.destroy();
+    }
+    logOnce(400, 0);
+  });
+  res.on("error", () => {
+    finished = true;
+    req.destroy();
+  });
+  req.on("end", () => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    let body = Buffer.concat(chunks);
+    if (body.length > 0) {
+      try {
+        const parsed = JSON.parse(body.toString("utf-8"));
+        // Only a completion request (it always carries messages) is pinned; probes and
+        // malformed bodies pass unchanged and are judged by the upstream.
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
+          const rewrites = pinCompletionBody(parsed, pin);
+          if (rewrites.length > 0) {
+            for (const rewrite of rewrites) {
+              logRewrite(setup, rewrite);
+            }
+            body = Buffer.from(JSON.stringify(parsed), "utf-8");
+          }
+        }
+      } catch {
+        // Forwarded unchanged.
+      }
+    }
+    done(body);
+  });
+}
+
+function isPinnedRoute(method, normalizedPath) {
+  return pin !== null && `${method} ${normalizedPath}` === `POST ${basePath}/chat/completions`;
 }
 
 function logAccess(method, reqPath, status, startMs, bytesOut) {
@@ -333,10 +542,23 @@ function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPa
 }
 
 function handleForwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce) {
+  if (isPinnedRoute(method, normalizedPath)) {
+    readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, (body) => {
+      forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, body);
+    });
+    return;
+  }
+  forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, null);
+}
+
+function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, pinnedBody) {
   const reqStrip = collectStripSet(req.headers, STRIP_REQ_ONLY);
   const fwdHeaders = filterHeaders(req.headers, reqStrip);
   fwdHeaders["host"] = upstream.host;
   fwdHeaders["authorization"] = `Bearer ${API_KEY}`;
+  if (pinnedBody !== null) {
+    fwdHeaders["content-length"] = String(pinnedBody.length);
+  }
 
   const transport = upstream.protocol === "https:" ? https : http;
   const defaultPort = upstream.protocol === "https:" ? 443 : 80;
@@ -423,7 +645,11 @@ function handleForwardRequest(req, res, upstream, idleTimeoutMs, method, normali
       logOnce(res.headersSent ? upstreamStatus : 499, bytesOut);
     }
   });
-  req.pipe(upReq);
+  if (pinnedBody !== null) {
+    upReq.end(pinnedBody);
+  } else {
+    req.pipe(upReq);
+  }
 }
 
 let listenPort;
@@ -431,6 +657,7 @@ let idleTimeoutMs;
 let bindHost;
 let upstream;
 let basePath;
+let pin = null;
 
 try {
   if (MODE !== "proxy" && MODE !== "capture") {
@@ -445,6 +672,7 @@ try {
     }
     upstream = parseUpstream(UPSTREAM_RAW);
     basePath = normalizeBasePath(upstream.pathname);
+    pin = parsePin(PIN_RAW);
   } else {
     upstream = null;
     basePath = normalizeBasePath(process.env.EVAL_PROXY_BASE_PATH || "/v1");

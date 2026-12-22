@@ -850,8 +850,13 @@ def generate_models_json(
     setup_models_path: Optional[Path] = None,
     template_path: Optional[Path] = None,
     thinking_mode: Optional[str] = None,
+    setup_name: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Generate final models.json content where the eval provider always wins."""
+    """Generate final models.json content where the eval provider always wins.
+
+    With ``setup_name`` the eval provider sends an ``X-Eval-Setup`` header, so the
+    proxy can label its log lines per setup. The proxy strips the header upstream.
+    """
     if template_path is not None:
         eval_doc = load_models_template(template_path, base_url, model_id, thinking_mode)
     else:
@@ -881,8 +886,112 @@ def generate_models_json(
     for provider_name, provider_cfg in eval_doc["providers"].items():
         merged_providers[provider_name] = provider_cfg
 
+    if setup_name:
+        eval_headers = merged_providers["eval"].get("headers")
+        if not isinstance(eval_headers, dict):
+            eval_headers = {}
+        eval_headers["X-Eval-Setup"] = setup_name
+        merged_providers["eval"]["headers"] = eval_headers
+
     merged["providers"] = merged_providers
     return merged
+
+
+# pi's startup thinking level when the runner passes no --thinking.
+DEFAULT_THINKING_LEVEL = "medium"
+PINNED_REQUEST_FIELDS = (
+    "model",
+    "reasoning_effort",
+    "thinking",
+    "temperature",
+    "top_p",
+    "max_tokens",
+)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def build_request_pin(
+    models_doc: dict[str, Any],
+    model_id: str,
+    *,
+    thinking: Optional[str] = None,
+) -> dict[str, Any]:
+    """Values the proxy enforces on every chat completion of the eval model.
+
+    They are what pi sends for the eval model entry when no setup interferes, so a
+    pinned request equals the stock request. ``None`` means the field must be absent.
+    """
+    provider = models_doc.get("providers", {}).get("eval")
+    if not isinstance(provider, dict):
+        raise ConfigError("models document has no eval provider")
+    api = provider.get("api", "openai-completions")
+    if api != "openai-completions":
+        raise ConfigError(
+            "request pinning supports only api 'openai-completions' for the eval "
+            f"provider, got {api!r}"
+        )
+    entries = [
+        entry
+        for entry in provider.get("models", [])
+        if isinstance(entry, dict) and entry.get("id") == model_id
+    ]
+    if not entries:
+        raise ConfigError(f"no model entry with id {model_id!r} in the eval provider")
+    entry = entries[0]
+
+    compat: dict[str, Any] = {}
+    for source in (provider.get("compat"), entry.get("compat")):
+        if isinstance(source, dict):
+            compat.update(source)
+
+    # pi merges the model's samplingParams, then the override of the effective level.
+    level = thinking or DEFAULT_THINKING_LEVEL
+    sampling: dict[str, Any] = {}
+    if isinstance(entry.get("samplingParams"), dict):
+        sampling.update(entry["samplingParams"])
+    by_level = entry.get("samplingParamsByThinkingLevel")
+    if isinstance(by_level, dict) and isinstance(by_level.get(level), dict):
+        sampling.update(by_level[level])
+
+    reasoning_effort: Optional[str] = None
+    if entry.get("reasoning") and compat.get("supportsReasoningEffort"):
+        level_map = entry.get("thinkingLevelMap")
+        level_map = level_map if isinstance(level_map, dict) else {}
+        if level_map and level not in level_map:
+            raise ConfigError(
+                f"--thinking {level} is not in the thinkingLevelMap of eval/{model_id}; "
+                "the proxy cannot pin reasoning_effort"
+            )
+        if level == "off":
+            off_value = level_map.get("off") if level_map else None
+            reasoning_effort = off_value if isinstance(off_value, str) else None
+        else:
+            mapped = level_map.get(level) if level_map else None
+            # pi falls back to the level name when the map has no string for it.
+            reasoning_effort = mapped if isinstance(mapped, str) and mapped else level
+
+    max_tokens_field = compat.get("maxTokensField") or "max_completion_tokens"
+    if max_tokens_field in sampling:
+        max_tokens = sampling[max_tokens_field]
+    else:
+        max_tokens = entry.get("maxTokens")
+    temperature = sampling.get("temperature")
+    top_p = sampling.get("top_p")
+    thinking_value = sampling.get("thinking")
+    return {
+        "model": model_id,
+        "reasoning_effort": reasoning_effort,
+        "thinking": thinking_value if isinstance(thinking_value, dict) else None,
+        "temperature": temperature if _is_number(temperature) else None,
+        "top_p": top_p if _is_number(top_p) else None,
+        "max_tokens": (
+            max_tokens if _is_number(max_tokens) and int(max_tokens) == max_tokens else None
+        ),
+        "max_tokens_field": max_tokens_field,
+    }
 
 
 def build_plan(setups: list[str], tasks: list[str], passes: int) -> list[RunSpec]:
@@ -1822,6 +1931,7 @@ def build_proxy_command(
     base_path: str = "/v1",
     capture_dir: Optional[Path] = None,
     idle_timeout_sec: Optional[str] = None,
+    pin: Optional[dict[str, Any]] = None,
     resolve: bool = True,
 ) -> list[str]:
     """Build detached docker run argv for eval-proxy.mjs (proxy or capture mode)."""
@@ -1868,6 +1978,8 @@ def build_proxy_command(
         )
         if idle_timeout_sec is not None:
             cmd.extend(["-e", f"EVAL_PROXY_IDLE_TIMEOUT_SEC={idle_timeout_sec}"])
+        if pin is not None:
+            cmd.extend(["-e", "EVAL_PIN=" + json.dumps(pin, separators=(",", ":"))])
     cmd.extend([image, "node", "/usr/local/bin/eval-proxy.mjs"])
     return cmd
 
@@ -2197,6 +2309,7 @@ class ProxySession:
         logs_dir: Optional[Path] = None,
         network_name: Optional[str] = None,
         proxy_name: Optional[str] = None,
+        pin: Optional[dict[str, Any]] = None,
     ) -> None:
         self.image = image
         self.tracker = tracker
@@ -2207,6 +2320,7 @@ class ProxySession:
         self.capture_dir = capture_dir
         self.idle_timeout_sec = idle_timeout_sec
         self.logs_dir = logs_dir
+        self.pin = pin
         self.network_name = network_name or make_network_name()
         self.proxy_name = proxy_name or make_proxy_name()
         self.ready_addr: Optional[str] = None
@@ -2224,6 +2338,7 @@ class ProxySession:
                 base_path=self.base_path,
                 capture_dir=self.capture_dir,
                 idle_timeout_sec=self.idle_timeout_sec,
+                pin=self.pin,
             )
         )
         run_proc = subprocess.run(
@@ -2813,6 +2928,7 @@ def execute_single_run(
         setup_models_path=setup_models_path if setup_models_path.exists() else None,
         template_path=template_path,
         thinking_mode=thinking_mode,
+        setup_name=spec.setup,
     )
 
     setup_logs_dir = logs_dir / spec.setup
@@ -3190,8 +3306,16 @@ def run_dry_run(
 ) -> None:
     """Validate configuration and print the execution plan without running Docker."""
     upstream = parse_upstream_url(base_url)
-    if template_path is not None:
-        load_models_template(template_path, upstream.proxy_base_url, model_id, thinking_mode)
+    request_pin = build_request_pin(
+        generate_models_json(
+            base_url=upstream.proxy_base_url,
+            model_id=model_id,
+            template_path=template_path,
+            thinking_mode=thinking_mode,
+        ),
+        model_id,
+        thinking=thinking,
+    )
     for setup in dict.fromkeys(spec.setup for spec in plan):
         validate_setup(setups_dir / setup)
     prompts: dict[str, str] = {}
@@ -3217,9 +3341,10 @@ def run_dry_run(
         )
     )
     print(f"Planned runs: {len(plan)} total ({skipped} already completed, {len(pending)} to run)")
+    print(f"request pin: {json.dumps(request_pin, sort_keys=True)}")
     print(f"network: {scrub_secret(_format_cmd_for_display(build_network_create_command(net_name)), api_key)}")
     print(
-        f"proxy:   {scrub_secret(_format_cmd_for_display(build_proxy_command(proxy_name, net_name, image, upstream_url=upstream.raw)), api_key)}"
+        f"proxy:   {scrub_secret(_format_cmd_for_display(build_proxy_command(proxy_name, net_name, image, upstream_url=upstream.raw, pin=request_pin)), api_key)}"
     )
     print(
         f"connect: {scrub_secret(_format_cmd_for_display(build_network_connect_command('bridge', proxy_name)), api_key)}"
@@ -4012,6 +4137,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pids_limit=pids_limit,
             )
 
+            request_pin = build_request_pin(
+                generate_models_json(
+                    base_url=upstream.proxy_base_url,
+                    model_id=model_id,
+                    template_path=args.models_template,
+                    thinking_mode=args.thinking_mode,
+                ),
+                model_id,
+                thinking=args.thinking,
+            )
+            print(f"[eval_runner] request pin: {json.dumps(request_pin, sort_keys=True)}", flush=True)
+
             proxy_session = ProxySession(
                 image=args.image,
                 tracker=tracker,
@@ -4020,6 +4157,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 api_key=api_key,
                 idle_timeout_sec=idle_timeout_sec,
                 logs_dir=DEFAULT_LOGS_DIR,
+                pin=request_pin,
             )
             proxy_session.start()
 

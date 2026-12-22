@@ -4,6 +4,20 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
+## [0.5.0] - Unreleased
+
+### Added
+
+- **Request pinning at the proxy (`docker/eval-proxy.mjs`)**: In forward mode with `EVAL_PIN` set, the proxy reads every `POST <base path>/chat/completions` body that carries `messages`, pins it, and forwards it with a corrected `Content-Length`. `model` and `reasoning_effort` are set to the pinned values when missing or different, `max_tokens` (or the field the model entry's `compat` names) likewise, and `thinking` is enforced only when `--thinking-mode` is set. `temperature`, `top_p`, the other output-limit names, and the remaining sampling knobs are removed. Each rewrite writes one `REWRITE` line (setup, field, old value cut to 40 characters, new value; never bodies or keys). Compressed bodies get HTTP `415`, bodies over 64 MiB HTTP `413`. Without `EVAL_PIN` the proxy behaves as before; an invalid `EVAL_PIN` keeps it from starting.
+- **Runner side**: `build_request_pin` derives the pinned values from the eval model entry the runner generates, `ProxySession` passes them as one `EVAL_PIN` environment argument, and the dry run and the run log print `request pin`. The generated `eval` provider sends an `X-Eval-Setup` header (stripped upstream) so `REWRITE` lines name the setup. `--models-template` must declare `api: openai-completions` and an entry for `EVAL_MODEL` (exit `2` otherwise).
+- **Scanner attention rules**: `scripts/scan_setup.py` reports `defaultThinkingLevel` and `modelThinkingLevels` in `settings.json` and a `before_provider_request` hook in JS/TS files as `attention` findings (`REQ_THINKING_LEVEL_DEFAULT`, `REQ_THINKING_LEVELS_PER_MODEL`, `REQ_PAYLOAD_REWRITE`): printed as `[ATTENTION]`, listed under `attention` in `--json`, never part of the exit code, never waived.
+- **Tests**: `tests/node/proxy-pin.test.mjs` starts the real proxy next to a recording upstream (tampered, stock, missing-field, probe, chunked, non-JSON, compressed, truncation, thinking-mode, alternate output-limit field, no-pin, and invalid-pin cases) and runs inside the Python suite through `tests/test_proxy_pin_node.py`. `tests/test_request_pin.py` covers the pin derivation, the label header, and the proxy command. The fake-docker run asserts the `EVAL_PIN` argument and the label header per setup. A Docker stub test sends what a `before_provider_request` hook returns and asserts the upstream saw the stock request and that `proxy.log` has the seven `REWRITE` lines.
+- **Documentation**: README sections `Logs`, `Security model`, `Reviewing a submission`, and `Limitations`; `docs/DESIGN-v1.4.md` with the pinned-values table; deviation D35.
+
+### Changed
+
+- **Scanner output**: `--json` gains an `attention` list, and the text summary ends with the number of attention findings.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

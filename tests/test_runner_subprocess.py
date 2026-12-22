@@ -29,17 +29,21 @@ from pathlib import Path
 args = sys.argv[1:]
 log_path = os.environ.get("FAKE_DOCKER_LOG")
 if log_path:
+    record = {
+        "args": args,
+        "has_key": "EVAL_API_KEY" in os.environ,
+        "eval_api_key": os.environ.get("EVAL_API_KEY"),
+    }
+    agent_mount = next((a for a in args if "target=/pi-agent" in a and "src=" in a), "")
+    if agent_mount:
+        src = next((part[4:] for part in agent_mount.split(",") if part.startswith("src=")), "")
+        try:
+            models = json.loads((Path(src) / "models.json").read_text(encoding="utf-8"))
+            record["agent_eval_headers"] = models.get("providers", {}).get("eval", {}).get("headers")
+        except (OSError, ValueError):
+            record["agent_eval_headers"] = None
     with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(
-            json.dumps(
-                {
-                    "args": args,
-                    "has_key": "EVAL_API_KEY" in os.environ,
-                    "eval_api_key": os.environ.get("EVAL_API_KEY"),
-                }
-            )
-            + "\n"
-        )
+        fh.write(json.dumps(record) + "\n")
 
 mode = os.environ.get("FAKE_DOCKER_MODE", "normal")
 state_dir = Path(os.environ.get("FAKE_DOCKER_PID_DIR", "."))
@@ -470,6 +474,10 @@ class RunnerSubprocessTests(unittest.TestCase):
             self.assertIn("Planned runs: 4 total (0 already completed, 4 to run)", proc.stdout)
             self.assertIn("network:", proc.stdout)
             self.assertIn("proxy:", proc.stdout)
+            self.assertIn("request pin: {", proc.stdout)
+            self.assertIn('"reasoning_effort": "medium"', proc.stdout)
+            self.assertIn('"max_tokens": 65536', proc.stdout)
+            self.assertIn("EVAL_PIN=", proc.stdout)
             self.assertIn("connect:", proc.stdout)
             self.assertIn("teardown:", proc.stdout)
             self.assertIn("--cap-drop=ALL", proc.stdout)
@@ -545,8 +553,17 @@ class RunnerSubprocessTests(unittest.TestCase):
             agent_records = [r for r in call_records if "/usr/local/bin/eval-agent" in r["args"]]
             preflight_records = [r for r in call_records if "--list-models" in r["args"]]
             self.assertEqual(len(proxy_records), 1)
+            pin_args = [a for a in proxy_records[0]["args"] if a.startswith("EVAL_PIN=")]
+            self.assertEqual(len(pin_args), 1, proxy_records[0]["args"])
+            request_pin = json.loads(pin_args[0][len("EVAL_PIN=") :])
+            self.assertEqual(request_pin["model"], "deepseek-v4.1-flash")
+            self.assertEqual(request_pin["reasoning_effort"], "medium")
+            self.assertEqual(request_pin["max_tokens"], 65536)
+            self.assertIsNone(request_pin["thinking"])
             self.assertEqual(proxy_records[0]["eval_api_key"], secret)
             self.assertTrue(all(r["eval_api_key"] == eval_runner.DUMMY_API_KEY for r in agent_records))
+            labels = sorted((r.get("agent_eval_headers") or {}).get("X-Eval-Setup") for r in agent_records)
+            self.assertEqual(labels, ["custom", "stock-pi"])
             self.assertTrue(all(r["eval_api_key"] == eval_runner.DUMMY_API_KEY for r in preflight_records))
             self.assertTrue(any(r["args"][:2] == ["rm", "-f"] for r in call_records))
             self.assertTrue(any(r["args"][:2] == ["network", "rm"] for r in call_records))
@@ -1538,7 +1555,7 @@ class RunnerSubprocessTests(unittest.TestCase):
                 [
                     "--dry-run",
                     "--models-template",
-                    str(no_entry),
+                    str(bad_type),
                     "--setups-dir",
                     str(setups_dir),
                     "--tasks-dir",
@@ -1547,6 +1564,22 @@ class RunnerSubprocessTests(unittest.TestCase):
                 root,
             )
             self.assertEqual(plain.returncode, 0, plain.stderr)
+
+            # The request pin needs the eval model entry, with or without the flag.
+            missing_entry = self._run_cli(
+                [
+                    "--dry-run",
+                    "--models-template",
+                    str(no_entry),
+                    "--setups-dir",
+                    str(setups_dir),
+                    "--tasks-dir",
+                    str(tasks_dir),
+                ],
+                root,
+            )
+            self.assertEqual(missing_entry.returncode, 2, missing_entry.stdout + missing_entry.stderr)
+            self.assertIn("no model entry with id", missing_entry.stderr)
 
     def test_thinking_mode_dry_run_logs_csv_and_staged_models_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1614,12 +1647,14 @@ class RunnerSubprocessTests(unittest.TestCase):
                         self.assertEqual(stderr_lines[0], f"[eval_runner] thinking-mode: {thinking_mode}")
 
                     staged_doc = json.loads(dumped.read_text(encoding="utf-8"))
-                    expected_doc = eval_runner.build_eval_models_doc(
+                    expected_doc = eval_runner.generate_models_json(
                         "http://eval-proxy:8080/v1",
                         eval_runner.DEFAULT_MODEL,
                         thinking_mode=thinking_mode,
+                        setup_name="stock-pi",
                     )
                     self.assertEqual(staged_doc, expected_doc)
+                    self.assertEqual(staged_doc["providers"]["eval"]["headers"], {"X-Eval-Setup": "stock-pi"})
 
 
 if __name__ == "__main__":

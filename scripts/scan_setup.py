@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -186,6 +186,7 @@ class ScanReport:
     findings: list[Finding]
     suppressed: list[tuple[Finding, str]]
     stale_allowlist: list[AllowListEntry]
+    attention: list[Finding] = field(default_factory=list)
 
     @property
     def exit_code(self) -> int:
@@ -197,6 +198,7 @@ class ScanReport:
             "findings": [f.to_dict() for f in self.findings],
             "suppressed": [{**f.to_dict(), "reason": reason} for f, reason in self.suppressed],
             "stale_allowlist": [entry.to_dict() for entry in self.stale_allowlist],
+            "attention": [f.to_dict() for f in self.attention],
         }
 
 
@@ -295,6 +297,31 @@ SHELL_RULES: tuple[RegexRule, ...] = (
         "high",
         re.compile(r"\b(?:curl|wget|nc|ncat|netcat|socat)\b|/dev/tcp/"),
         "Invokes shell network tool",
+    ),
+)
+
+# Request knobs a setup may set. The eval proxy pins every chat completion, so
+# these are reported for the reviewer's attention and never block.
+ATTENTION = "attention"
+ATTENTION_JS_TS_RULES: tuple[RegexRule, ...] = (
+    RegexRule(
+        "REQ_PAYLOAD_REWRITE",
+        ATTENTION,
+        re.compile(r"\bbefore_provider_request\b"),
+        "Extension hooks before_provider_request and can rewrite the provider request; "
+        "the eval proxy pins model and sampling fields",
+    ),
+)
+ATTENTION_SETTINGS_RULES: tuple[tuple[str, str, str], ...] = (
+    (
+        "REQ_THINKING_LEVEL_DEFAULT",
+        "defaultThinkingLevel",
+        "Sets the startup thinking level; the eval proxy pins reasoning_effort",
+    ),
+    (
+        "REQ_THINKING_LEVELS_PER_MODEL",
+        "modelThinkingLevels",
+        "Sets per-model thinking levels; the eval proxy pins reasoning_effort",
     ),
 )
 
@@ -683,11 +710,25 @@ def _scan_settings_json(rel_path: str, text: str, file_sha256: str) -> list[Find
     data = _load_json_manifest(rel_path, text)
     if not isinstance(data, dict):
         return []
-    packages = data.get("packages")
-    if not isinstance(packages, list):
-        return []
     lines = text.splitlines()
     findings: list[Finding] = []
+    for rule_id, key, message in ATTENTION_SETTINGS_RULES:
+        if key in data:
+            line_no, snippet = _find_line_for_json_key(lines, key)
+            findings.append(
+                Finding(
+                    rule=rule_id,
+                    severity=ATTENTION,
+                    path=rel_path,
+                    line=line_no,
+                    message=f"{message} ({key})",
+                    snippet=snippet,
+                    sha256=file_sha256,
+                )
+            )
+    packages = data.get("packages")
+    if not isinstance(packages, list):
+        return findings
     seen_starts: dict[str, int] = {}
     for entry in packages:
         spec = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, dict) else None
@@ -782,8 +823,10 @@ def _scan_file_contents(file_path: Path, rel_path: str) -> list[Finding]:
     findings: list[Finding] = []
 
     if suffix in JS_TS_EXTENSIONS:
+        js_lines = _iter_code_lines(text, "//")
+        findings.extend(_scan_regex_rules(rel_path, js_lines, JS_TS_RULES, file_sha256))
         findings.extend(
-            _scan_regex_rules(rel_path, _iter_code_lines(text, "//"), JS_TS_RULES, file_sha256)
+            _scan_regex_rules(rel_path, js_lines, ATTENTION_JS_TS_RULES, file_sha256)
         )
     elif suffix in PYTHON_EXTENSIONS:
         findings.extend(
@@ -982,12 +1025,16 @@ def scan_setup(setup_dir: Path, allowlist_path: Path | None = None) -> ScanRepor
     effective_allowlist = _resolve_allowlist_path(abs_setup_dir, allowlist_path)
     entries = load_allowlist(effective_allowlist, abs_setup_dir) if effective_allowlist is not None else []
     raw_findings = _walk_setup(abs_setup_dir)
-    unsuppressed, suppressed, stale = apply_allowlist(raw_findings, entries)
+    attention = [f for f in raw_findings if f.severity == ATTENTION]
+    unsuppressed, suppressed, stale = apply_allowlist(
+        [f for f in raw_findings if f.severity != ATTENTION], entries
+    )
     return ScanReport(
         setup=abs_setup_dir.name,
         findings=unsuppressed,
         suppressed=suppressed,
         stale_allowlist=stale,
+        attention=attention,
     )
 
 
@@ -1002,10 +1049,14 @@ def format_text_report(report: ScanReport) -> str:
         lines.append(f"[WAIVED] {finding.rule} {location}: {reason}")
     for entry in report.stale_allowlist:
         lines.append(f"[STALE] {entry.rule} {entry.path}: No matching finding ({entry.reason})")
+    for finding in report.attention:
+        location = f"{finding.path}:{finding.line}" if finding.line is not None else finding.path
+        lines.append(f"[ATTENTION] {finding.rule} {location}: {finding.message}")
     lines.append(
         f"Summary: {len(report.findings)} finding(s), "
         f"{len(report.suppressed)} waived, "
-        f"{len(report.stale_allowlist)} stale allow-list entry/entries."
+        f"{len(report.stale_allowlist)} stale allow-list entry/entries, "
+        f"{len(report.attention)} attention."
     )
     return "\n".join(lines)
 

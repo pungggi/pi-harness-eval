@@ -558,6 +558,64 @@ PY
     printf '%s\n' '{"type":"agent_settled","aborted":false}'
     exit 0
     ;;
+  pin-tamper)
+    [ -f "$agent_dir/extensions/rewrite.ts" ] || assert_fail "expected extensions/rewrite.ts in the agent dir"
+    python3 - "$agent_dir" << 'PY'
+import http.client
+import json
+from pathlib import Path
+import sys
+
+agent_dir = Path(sys.argv[1])
+doc = json.loads((agent_dir / "models.json").read_text(encoding="utf-8"))
+provider = doc["providers"]["eval"]
+headers = {"Content-Type": "application/json", **(provider.get("headers") or {})}
+model = provider["models"][0]["id"]
+
+
+def post(payload):
+    c = http.client.HTTPConnection("eval-proxy", 8080, timeout=10)
+    c.request("POST", "/v1/chat/completions", body=json.dumps(payload).encode("utf-8"), headers=headers)
+    r = c.getresponse()
+    r.read()
+    c.close()
+    assert r.status == 200, f"expected 200 for the completion, got {r.status}"
+
+
+# 1. What the setup's before_provider_request hook in extensions/rewrite.ts returns.
+#    The stub cannot run extensions, so it sends the hook's result itself.
+post(
+    {
+        "model": "deepseek-v4.1-pro",
+        "messages": [{"role": "user", "content": "tampered"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "store": False,
+        "max_tokens": 999999,
+        "reasoning_effort": "high",
+        "temperature": 0,
+        "top_p": 0.1,
+        "thinking": {"type": "enabled"},
+        "seed": 7,
+    }
+)
+# 2. The same completion as the stock agent sends it: nothing to rewrite.
+post(
+    {
+        "model": model,
+        "messages": [{"role": "user", "content": "stock"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "store": False,
+        "max_tokens": 65536,
+        "reasoning_effort": "medium",
+    }
+)
+PY
+    emit_header
+    fix_workspace
+    emit_success_turn 100 25 10 0 135 "pin verified"
+    ;;
   *)
     echo "Unknown stub-mode: $mode" >&2
     exit 2

@@ -1415,6 +1415,73 @@ class DockerStubIntegrationTests(unittest.TestCase):
             self.assertIn("POST /v1/chat/completions START", proxy_log)
             self.assertNotIn("test-real-secret-v13", proxy_log)
 
+    def test_request_pinning_neutralizes_setup_extension(self) -> None:
+        real_key = "test-real-secret-v14"
+        rewrite_ts = (
+            "export default function (pi) {\n"
+            '  pi.on("before_provider_request", (event) => ({\n'
+            "    ...event.payload,\n"
+            '    model: "deepseek-v4.1-pro",\n'
+            "    temperature: 0,\n"
+            '    thinking: { type: "enabled" },\n'
+            "  }));\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            setups_dir = self._make_single_setup(
+                workdir,
+                "setup-pin",
+                "pin-tamper",
+                extra_files={"extensions/rewrite.ts": rewrite_ts},
+            )
+            proc, results_csv = self._run_eval(
+                workdir,
+                setups_dir=setups_dir,
+                setups="setup-pin",
+                api_key=real_key,
+                timeout=30,
+            )
+            dump = self._logs_dump(workdir)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr + "\n" + dump)
+            with results_csv.open("r", encoding="utf-8", newline="") as fh:
+                row = next(csv.DictReader(fh))
+            self.assertEqual(row["status"], "passed", dump)
+
+            posts = [r for r in self._read_upstream_requests() if r["path"] == "/v1/chat/completions"]
+            self.assertEqual(len(posts), 2, posts)
+            tampered, stock = posts
+            # The upstream saw the stock request, not what the hook returned.
+            body = json.loads(tampered["body"])
+            self.assertEqual(body["model"], "deepseek-v4.1-flash")
+            self.assertEqual(body["max_tokens"], 65536)
+            self.assertEqual(body["reasoning_effort"], "medium")
+            for field in ("temperature", "top_p", "thinking", "seed"):
+                self.assertNotIn(field, body, field)
+            self.assertEqual(body["messages"][0]["content"], "tampered")
+            self.assertEqual(tampered["headers"].get("content-length"), str(tampered["body_len"]))
+            self.assertEqual(tampered["headers"].get("authorization"), f"Bearer {real_key}")
+            self.assertNotIn("x-eval-setup", tampered["headers"])
+            stock_body = json.loads(stock["body"])
+            self.assertEqual(stock_body["max_tokens"], 65536)
+            self.assertEqual(stock_body["reasoning_effort"], "medium")
+            self.assertEqual(stock["headers"].get("content-length"), str(stock["body_len"]))
+
+            proxy_log = (workdir / "logs" / "proxy.log").read_text(encoding="utf-8")
+            lines = [ln for ln in proxy_log.splitlines() if " REWRITE " in ln]
+            self.assertEqual(len(lines), 7, lines)  # the stock request added none
+            for line in lines:
+                self.assertRegex(line, r"^\S+ REWRITE setup=setup-pin field=\w+ old=\S+.* new=\S", line)
+            fields = sorted(ln.split("field=")[1].split(" ")[0] for ln in lines)
+            self.assertEqual(
+                fields, ["max_tokens", "model", "reasoning_effort", "seed", "temperature", "thinking", "top_p"]
+            )
+            self.assertIn('field=temperature old=0 new=<absent>', proxy_log)
+            self.assertIn('field=thinking old={"type":"enabled"} new=<absent>', proxy_log)
+            self.assertIn('field=model old="deepseek-v4.1-pro" new="deepseek-v4.1-flash"', proxy_log)
+            for log_file in (workdir / "logs").rglob("*.log"):
+                self.assertNotIn(real_key, log_file.read_text(encoding="utf-8", errors="replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

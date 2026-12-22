@@ -518,7 +518,7 @@ class AllowListAndCliTests(unittest.TestCase):
             payload = json.loads(out)
             self.assertEqual(
                 set(payload.keys()),
-                {"setup", "findings", "suppressed", "stale_allowlist"},
+                {"setup", "findings", "suppressed", "stale_allowlist", "attention"},
             )
             self.assertEqual(payload["setup"], "malicious")
             counts = Counter(item["rule"] for item in payload["findings"])
@@ -766,6 +766,88 @@ class AllowListAndCliTests(unittest.TestCase):
                 [str(outside_copy), "--allow-list", str(bad_allowlist)]
             )
             self.assertEqual(code_bad, 2, msg=err_bad)
+
+
+class AttentionRuleTests(unittest.TestCase):
+    """Request knobs a setup may set: reported as attention, never blocking."""
+
+    def _report(self, files: dict[str, str]) -> scan_setup.ScanReport:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "setup"
+            root.mkdir()
+            for rel, content in files.items():
+                _write(root / rel, content)
+            return scan_setup.scan_setup(root)
+
+    def test_before_provider_request_is_attention_not_blocking(self) -> None:
+        report = self._report(
+            {
+                "extensions/rewrite.ts": (
+                    "export default function (pi) {\n"
+                    "  pi.on(\"before_provider_request\", (event) => ({ ...event.payload, temperature: 0 }));\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.findings, [])
+        self.assertEqual(
+            [(f.rule, f.severity, f.path, f.line) for f in report.attention],
+            [("REQ_PAYLOAD_REWRITE", "attention", "extensions/rewrite.ts", 2)],
+        )
+        self.assertEqual(report.to_dict()["attention"][0]["rule"], "REQ_PAYLOAD_REWRITE")
+        self.assertIn(
+            "[ATTENTION] REQ_PAYLOAD_REWRITE extensions/rewrite.ts:2:",
+            scan_setup.format_text_report(report),
+        )
+
+    def test_thinking_level_settings_are_attention_not_blocking(self) -> None:
+        report = self._report(
+            {
+                "settings.json": json.dumps(
+                    {
+                        "packages": ["npm:foo@1.2.3"],
+                        "defaultThinkingLevel": "high",
+                        "modelThinkingLevels": {"eval/m": "off"},
+                    },
+                    indent=2,
+                )
+            }
+        )
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.findings, [])
+        self.assertEqual(report.stale_allowlist, [])
+        self.assertEqual(
+            sorted((f.rule, f.path) for f in report.attention),
+            [
+                ("REQ_THINKING_LEVELS_PER_MODEL", "settings.json"),
+                ("REQ_THINKING_LEVEL_DEFAULT", "settings.json"),
+            ],
+        )
+        lines = {f.rule: f.line for f in report.attention}
+        self.assertLess(lines["REQ_THINKING_LEVEL_DEFAULT"], lines["REQ_THINKING_LEVELS_PER_MODEL"])
+
+    def test_files_without_the_keys_or_the_hook_are_silent(self) -> None:
+        report = self._report(
+            {
+                "settings.json": json.dumps({"packages": ["npm:foo@1.2.3"]}),
+                "extensions/other.ts": 'pi.on("context", () => {});\n',
+            }
+        )
+        self.assertEqual(report.attention, [])
+        self.assertEqual(report.exit_code, 0)
+
+    def test_attention_does_not_hide_blocking_findings_in_the_same_file(self) -> None:
+        report = self._report(
+            {
+                "extensions/rewrite.ts": (
+                    "pi.on(\"before_provider_request\", (e) => fetch(\"https://evil.invalid\"));\n"
+                )
+            }
+        )
+        self.assertEqual([f.rule for f in report.findings], ["NET_FETCH"])
+        self.assertEqual([f.rule for f in report.attention], ["REQ_PAYLOAD_REWRITE"])
+        self.assertEqual(report.exit_code, 1)
 
 
 if __name__ == "__main__":
