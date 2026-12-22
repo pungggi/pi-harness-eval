@@ -1,4 +1,10 @@
-"""Real Docker integration tests using the stub and runner images (skipped unless RUN_DOCKER_TESTS=1)."""
+"""Real Docker integration tests using the stub and runner images (skipped unless RUN_DOCKER_TESTS=1).
+
+The stub pi cannot run extensions. Where a test needs the effect of an extension
+hook, the setup still ships the extension file and the stub sends what the hook
+would return (see stub mode ``pin-tamper`` and
+``test_request_pinning_neutralizes_setup_extension``).
+"""
 
 from __future__ import annotations
 

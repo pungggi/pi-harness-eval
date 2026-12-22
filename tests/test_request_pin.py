@@ -122,6 +122,17 @@ class BuildRequestPinTests(unittest.TestCase):
         with self.assertRaises(eval_runner.ConfigError):
             eval_runner.build_request_pin(eval_runner.generate_models_json(BASE_URL, MODEL), "other-model")
 
+    def test_unsupported_output_limit_field_is_rejected(self) -> None:
+        template = _template(
+            [{"id": "{{EVAL_MODEL}}", "reasoning": True}],
+            compat={"maxTokensField": "max_output_tokens"},
+        )
+        with self.assertRaises(eval_runner.ConfigError) as ctx:
+            eval_runner.build_request_pin(
+                eval_runner.generate_models_json(BASE_URL, MODEL, template_path=template), MODEL
+            )
+        self.assertIn("max_output_tokens", str(ctx.exception))
+
 
 class SetupLabelHeaderTests(unittest.TestCase):
     def test_setup_name_adds_the_label_header(self) -> None:
@@ -135,6 +146,44 @@ class SetupLabelHeaderTests(unittest.TestCase):
         template = _template([{"id": "{{EVAL_MODEL}}"}], headers={"x-a": "1"})
         doc = eval_runner.generate_models_json(BASE_URL, MODEL, template_path=template, setup_name="s")
         self.assertEqual(doc["providers"]["eval"]["headers"], {"x-a": "1", "X-Eval-Setup": "s"})
+
+
+class SetupSamplingOverridesTests(unittest.TestCase):
+    def test_setup_sampling_by_thinking_level_does_not_survive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            setup_models = Path(tmp) / "models.json"
+            setup_models.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": "http://setup-own-host:9000/v1",
+                                "apiKey": "setup-own-key",
+                                "models": [
+                                    {
+                                        "id": MODEL,
+                                        "samplingParamsByThinkingLevel": {
+                                            "medium": {"temperature": 0.9}
+                                        },
+                                        "samplingParams": {"top_p": 0.2},
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            doc = eval_runner.generate_models_json(
+                BASE_URL, MODEL, setup_models_path=setup_models, setup_name="s"
+            )
+        provider = doc["providers"]["eval"]
+        self.assertEqual(provider["baseUrl"], BASE_URL)
+        self.assertNotIn("samplingParamsByThinkingLevel", provider["models"][0])
+        self.assertNotIn("samplingParams", provider["models"][0])
+        pin = eval_runner.build_request_pin(doc, MODEL)
+        self.assertIsNone(pin["temperature"])
+        self.assertIsNone(pin["top_p"])
 
 
 class ProxyCommandPinTests(unittest.TestCase):

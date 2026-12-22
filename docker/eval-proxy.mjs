@@ -18,25 +18,19 @@ const SETUP_HEADER = "x-eval-setup";
 // Fields the runner pins for every chat completion: a value is enforced (added when
 // missing, replaced when different), null means the field must be absent.
 const PINNED_FIELDS = ["model", "reasoning_effort", "thinking", "temperature", "top_p", "max_tokens"];
-// Other names for the output limit on chat completion APIs: only the pinned one survives.
-const MAX_FIELD_NAMES = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
-// Sampling knobs that no pinned request carries: always removed when a setup sends them.
-const STRIP_ONLY_FIELDS = [
-  "reasoning",
-  "enable_thinking",
-  "thinking_token_budget",
-  "chat_template_kwargs",
-  "frequency_penalty",
-  "presence_penalty",
-  "stop",
-  "seed",
-  "n",
-  "logprobs",
-  "top_logprobs",
-  "logit_bias",
-  "top_k",
-  "min_p",
+// Top-level keys of the stock chat completion. pi 1.10.0 is pinned in the image, so
+// this set is fixed; with a pin active every other key is removed, and a knob that
+// is missing from a deny-list cannot slip through.
+const STOCK_BODY_KEYS = [
+  "model",
+  "messages",
+  "stream",
+  "stream_options",
+  "store",
+  "tools",
+  "reasoning_effort",
 ];
+const ALLOWED_MAX_TOKENS_FIELDS = ["max_tokens", "max_completion_tokens"];
 
 const MODE = process.env.EVAL_PROXY_MODE || "proxy";
 const CAPTURE_DIR = process.env.EVAL_CAPTURE_DIR || "/capture";
@@ -203,11 +197,32 @@ function logStart(method, reqPath) {
 function sanitizeLogSetup(headers) {
   const raw = headers[SETUP_HEADER];
   const one = Array.isArray(raw) ? raw[0] : raw;
-  const clean = String(one || "").replace(/[^A-Za-z0-9._-]/g, "?").slice(0, MAX_LOG_SETUP_LEN);
+  // The header is client-controlled: redact the raw value first, so a cut can never
+  // split the key, then drop every character that is not safe in a log line (the
+  // brackets of the redaction marker stay).
+  let text = String(one || "");
   if (API_KEY) {
-    return clean.split(API_KEY).join("[REDACTED]") || "-";
+    text = text.split(API_KEY).join("[REDACTED]");
   }
+  const clean = text.replace(/[^A-Za-z0-9._\[\]-]/g, "?").slice(0, MAX_LOG_SETUP_LEN);
   return clean || "-";
+}
+
+function sanitizeLogKey(key) {
+  return String(key).replace(/[^A-Za-z0-9._\[\]-]/g, "?").slice(0, MAX_LOG_VALUE_LEN);
+}
+
+function logRejected(setup, method, reqPath, reason) {
+  // Never the body: only why it was refused.
+  process.stderr.write(
+    `${new Date().toISOString()} REJECTED setup=${setup} route=${sanitizeLogMethod(method)} ${sanitizeLogPath(reqPath)} reason=${reason}\n`,
+  );
+}
+
+function logRefusedRoute(headers, method, reqPath) {
+  process.stderr.write(
+    `${new Date().toISOString()} REFUSED setup=${sanitizeLogSetup(headers)} route=${sanitizeLogMethod(method)} ${sanitizeLogPath(reqPath)} reason=closed-by-pin\n`,
+  );
 }
 
 function formatLogValue(value) {
@@ -263,6 +278,9 @@ function parsePin(raw) {
       throw new Error(`EVAL_PIN field ${field} must be an object or null`);
     }
   }
+  if (doc.max_tokens_field !== undefined && !ALLOWED_MAX_TOKENS_FIELDS.includes(doc.max_tokens_field)) {
+    throw new Error(`EVAL_PIN max_tokens_field must be one of ${ALLOWED_MAX_TOKENS_FIELDS.join(", ")}`);
+  }
   return doc;
 }
 
@@ -271,7 +289,9 @@ function sameJson(a, b) {
 }
 
 // Rewrite a chat completion body in place and return the list of rewrites.
-// `new` is undefined when the field was removed.
+// `new` is undefined when the field was removed. Pinned fields are enforced first;
+// then every top-level key outside the stock set (plus the pinned optional
+// fields) is removed.
 function pinCompletionBody(body, pin) {
   const rewrites = [];
   const apply = (field, wanted) => {
@@ -289,13 +309,20 @@ function pinCompletionBody(body, pin) {
       rewrites.push({ field, old: current, new: wanted });
     }
   };
-  const maxField = pin.max_tokens_field === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens";
+  const maxField = pin.max_tokens_field || "max_completion_tokens";
   for (const field of PINNED_FIELDS) {
     apply(field === "max_tokens" ? maxField : field, pin[field]);
   }
-  for (const field of [...MAX_FIELD_NAMES, ...STRIP_ONLY_FIELDS]) {
-    if (field !== maxField) {
-      apply(field, null);
+  const allowed = new Set([...STOCK_BODY_KEYS, maxField]);
+  for (const field of ["thinking", "temperature", "top_p"]) {
+    if (pin[field] !== null && pin[field] !== undefined) {
+      allowed.add(field);
+    }
+  }
+  for (const key of Object.keys(body)) {
+    if (!allowed.has(key)) {
+      rewrites.push({ field: sanitizeLogKey(key), old: body[key], new: undefined });
+      delete body[key];
     }
   }
   return rewrites;
@@ -355,26 +382,36 @@ function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done
       return;
     }
     finished = true;
-    let body = Buffer.concat(chunks);
-    if (body.length > 0) {
-      try {
-        const parsed = JSON.parse(body.toString("utf-8"));
-        // Only a completion request (it always carries messages) is pinned; probes and
-        // malformed bodies pass unchanged and are judged by the upstream.
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.messages)) {
-          const rewrites = pinCompletionBody(parsed, pin);
-          if (rewrites.length > 0) {
-            for (const rewrite of rewrites) {
-              logRewrite(setup, rewrite);
-            }
-            body = Buffer.from(JSON.stringify(parsed), "utf-8");
-          }
-        }
-      } catch {
-        // Forwarded unchanged.
-      }
+    const body = Buffer.concat(chunks);
+    // Fail closed: only a JSON object with a messages array is a completion request.
+    // Anything else is refused and never reaches the upstream.
+    let parsed;
+    let parsedOk = true;
+    try {
+      parsed = JSON.parse(body.toString("utf-8"));
+    } catch {
+      parsedOk = false;
     }
-    done(body);
+    let reason = null;
+    if (!parsedOk) {
+      reason = "not-json";
+    } else if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      reason = "not-object";
+    } else if (!Array.isArray(parsed.messages)) {
+      reason = "no-messages";
+    }
+    if (reason !== null) {
+      logRejected(setup, method, normalizedPath, reason);
+      sendJson(res, 400, { error: "invalid chat completion request" }, method, normalizedPath, startMs, logOnce);
+      return;
+    }
+    const rewrites = pinCompletionBody(parsed, pin);
+    for (const rewrite of rewrites) {
+      logRewrite(setup, rewrite);
+    }
+    // Always the re-serialised object, never the original bytes: duplicate keys are
+    // gone and what goes upstream is exactly what was checked.
+    done(Buffer.from(JSON.stringify(parsed), "utf-8"));
   });
 }
 
@@ -688,6 +725,9 @@ const ALLOWED_ROUTES = new Set([
   `POST ${basePath}/messages`,
   `GET ${basePath}/models`,
 ]);
+// Only chat completions are pinned, so the two other inference routes are closed
+// while a pin is active.
+const CLOSED_BY_PIN_ROUTES = new Set([`POST ${basePath}/responses`, `POST ${basePath}/messages`]);
 
 const server = http.createServer((req, res) => {
   const startMs = Date.now();
@@ -717,6 +757,21 @@ const server = http.createServer((req, res) => {
 
   if (!ALLOWED_ROUTES.has(routeKey)) {
     sendJson(res, 403, { error: "path not allowed" }, method, normalizedPath, startMs, logOnce);
+    return;
+  }
+
+  if (pin !== null && CLOSED_BY_PIN_ROUTES.has(routeKey)) {
+    logRefusedRoute(req.headers, method, normalizedPath);
+    req.resume();
+    sendJson(
+      res,
+      403,
+      { error: "route closed while request pinning is active" },
+      method,
+      normalizedPath,
+      startMs,
+      logOnce,
+    );
     return;
   }
 

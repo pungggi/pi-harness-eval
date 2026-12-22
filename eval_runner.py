@@ -98,6 +98,17 @@ DIFF_COMPARE_CHUNK_BYTES = 64 * 1024
 COMPLETED_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid"})
 VALID_STATUSES = frozenset({"passed", "failed", "timeout", "budget", "invalid", "error"})
 CONTENT_FILTER_DETAIL = "provider content filter"
+CONTEXT_LENGTH_DETAIL = "context_length"
+# Lower-case fragments of provider messages that report an over-long prompt.
+CONTEXT_LENGTH_MARKERS = (
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+)
 WILSON_Z_95 = 1.959964
 
 
@@ -907,6 +918,8 @@ PINNED_REQUEST_FIELDS = (
     "top_p",
     "max_tokens",
 )
+# The two names pi knows for the output limit of a chat completion.
+ALLOWED_MAX_TOKENS_FIELDS = ("max_tokens", "max_completion_tokens")
 
 
 def _is_number(value: Any) -> bool:
@@ -974,10 +987,12 @@ def build_request_pin(
             reasoning_effort = mapped if isinstance(mapped, str) and mapped else level
 
     max_tokens_field = compat.get("maxTokensField") or "max_completion_tokens"
-    if max_tokens_field in sampling:
-        max_tokens = sampling[max_tokens_field]
-    else:
-        max_tokens = entry.get("maxTokens")
+    if max_tokens_field not in ALLOWED_MAX_TOKENS_FIELDS:
+        raise ConfigError(
+            "compat.maxTokensField of eval/" + model_id + " must be one of "
+            + ", ".join(ALLOWED_MAX_TOKENS_FIELDS) + f"; got {max_tokens_field!r}"
+        )
+    max_tokens = sampling.get(max_tokens_field, entry.get("maxTokens"))
     temperature = sampling.get("temperature")
     top_p = sampling.get("top_p")
     thinking_value = sampling.get("thinking")
@@ -1629,16 +1644,19 @@ def classify_error_detail(usage: UsageSummary) -> Optional[str]:
     if usage.final_stop_reason != "error":
         return None
     raw_reason = usage.final_raw_stop_reason
+    error_msg = usage.final_error_message
     if raw_reason:
         if raw_reason == "content_filter" or raw_reason.startswith("content_filter."):
             return CONTENT_FILTER_DETAIL
-        return None
-    error_msg = usage.final_error_message
-    if error_msg and (
+    elif error_msg and (
         error_msg == "Provider finish_reason: content_filter"
         or error_msg.startswith("Provider finish_reason: content_filter (")
     ):
         return CONTENT_FILTER_DETAIL
+    if error_msg:
+        lowered = error_msg.lower()
+        if any(marker in lowered for marker in CONTEXT_LENGTH_MARKERS):
+            return CONTEXT_LENGTH_DETAIL
     return None
 
 

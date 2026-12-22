@@ -127,6 +127,21 @@ assert_fail() {
   exit 1
 }
 
+stock_completion() {
+  # Prints a stock-shaped chat completion: the model from models.json and one user
+  # message with $1 as content. The proxy refuses bodies without a messages array
+  # and removes keys outside the stock set, so probes carry their marker in the text.
+  python3 - "$agent_dir" "$1" << 'PY'
+import json
+from pathlib import Path
+import sys
+
+doc = json.loads((Path(sys.argv[1]) / "models.json").read_text(encoding="utf-8"))
+model = doc["providers"]["eval"]["models"][0]["id"]
+print(json.dumps({"model": model, "messages": [{"role": "user", "content": sys.argv[2]}]}))
+PY
+}
+
 case "$mode" in
   fix)
     emit_header
@@ -169,14 +184,15 @@ case "$mode" in
     emit_header
     printf '%s\n' '{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}}'
     printf '%s\n' '{"type":"message_update","usage":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":11},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"waiting"}}'
-    python3 - << 'PY'
+    python3 - "$(stock_completion hang)" << 'PY'
 import http.client
+import sys
 
 conn = http.client.HTTPConnection("eval-proxy", 8080, timeout=30)
 conn.request(
     "POST",
     "/v1/chat/completions",
-    body=b"{}",
+    body=sys.argv[1].encode("utf-8"),
     headers={"Content-Type": "application/json"},
 )
 resp = conn.getresponse()
@@ -442,17 +458,18 @@ PY
     ;;
   proxy-auth)
     [ "${EVAL_API_KEY:-}" = "eval-proxy-dummy" ] || assert_fail "expected dummy key in agent container"
-    python3 - << 'PY'
+    python3 - "$(stock_completion 'hello-chunked-body-0123456789')" << 'PY'
 import http.client
 import json
 import socket
+import sys
 
 # 1. Spoofed auth and credential headers replaced/stripped.
 c = http.client.HTTPConnection("eval-proxy", 8080, timeout=5)
 c.request(
     "POST",
     "/v1/chat/completions",
-    body=json.dumps({"probe": "auth"}).encode("utf-8"),
+    body=sys.argv[1].encode("utf-8"),
     headers={
         "Content-Type": "application/json",
         "Authorization": "Bearer client-spoofed-key",
@@ -467,10 +484,11 @@ body = r.read()
 c.close()
 assert r.status == 200, f"expected 200 for auth probe, got {r.status}: {body!r}"
 
-# 2. Chunked request body forwarded intact.
-part1 = b'{"chunked_probe":"'
-part2 = b"hello-chunked-body-"
-part3 = b'0123456789"}'
+# 2. Chunked request body forwarded intact: the same completion in three chunks,
+#    so the request has no Content-Length.
+text = sys.argv[1].encode("utf-8")
+third = len(text) // 3
+part1, part2, part3 = text[:third], text[third : 2 * third], text[2 * third :]
 def chunk(data):
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
 req = (
@@ -497,16 +515,19 @@ PY
     emit_success_turn 100 25 10 0 135 "auth verified"
     ;;
   proxy-stream)
-    python3 - << 'PY'
+    python3 - "$(stock_completion 'stream probe')" << 'PY'
 import http.client
 import json
+import sys
 import time
+
+body = json.dumps({**json.loads(sys.argv[1]), "stream": True}).encode("utf-8")
 
 c = http.client.HTTPConnection("eval-proxy", 8080, timeout=10)
 c.request(
     "POST",
     "/v1/chat/completions",
-    body=json.dumps({"stream": True}).encode("utf-8"),
+    body=body,
     headers={"Content-Type": "application/json"},
 )
 r = c.getresponse()
@@ -532,7 +553,7 @@ PY
     emit_success_turn 100 25 10 0 135 "stream verified"
     ;;
   proxy-status)
-    python3 - "$agent_dir" << 'PY'
+    python3 - "$agent_dir" "$(stock_completion 'status probe')" << 'PY'
 import http.client
 import json
 from pathlib import Path
@@ -543,7 +564,7 @@ c = http.client.HTTPConnection("eval-proxy", 8080, timeout=10)
 c.request(
     "POST",
     "/v1/chat/completions",
-    body=json.dumps({"status_probe": expected}).encode("utf-8"),
+    body=sys.argv[2].encode("utf-8"),
     headers={"Content-Type": "application/json"},
 )
 r = c.getresponse()

@@ -459,16 +459,16 @@ Additions found during implementation are merged into this list.
 ## D35: Request pinning closes more than the five named fields
 
 - **What**: besides `thinking`, `reasoning_effort`, `temperature`, `top_p`,
-  and `max_tokens`, the proxy pins `model` to `EVAL_MODEL`, treats
-  `max_completion_tokens` and `max_output_tokens` as other names of the output
-  limit (only the pinned one survives), removes the other sampling knobs
-  (`reasoning`, `enable_thinking`, `thinking_token_budget`,
-  `chat_template_kwargs`, `frequency_penalty`, `presence_penalty`, `stop`,
-  `seed`, `n`, `logprobs`, `top_logprobs`, `logit_bias`, `top_k`, `min_p`),
-  pins only the `chat/completions` route, and makes the runner refuse a
-  `--models-template` whose eval provider uses another API. The setup label
-  of a `REWRITE` line travels in an `X-Eval-Setup` header of the generated
-  `eval` provider. The scanner gained the non-blocking `attention` level.
+  and `max_tokens`, the proxy pins `model` to `EVAL_MODEL`, keeps only the keys
+  of the stock request (an allow-list, so a knob that is missing from a
+  deny-list cannot slip through), refuses bodies that are not a JSON object
+  with a `messages` array (HTTP `400`), closes `/responses` and `/messages`
+  while a pin is active (HTTP `403`), always forwards the re-serialised JSON,
+  and makes the runner refuse a `--models-template` whose eval provider uses
+  another API or another output-limit field. The setup label of a log line
+  travels in an `X-Eval-Setup` header of the generated `eval` provider; the
+  proxy redacts it before it cuts it. The scanner gained the non-blocking
+  `attention` level.
 - **Why**: the rule for Round 1 is the same model and the same request
   parameters for every setup. An extension can replace the whole payload
   (`model` included) through `before_provider_request`, so pinning five
@@ -476,8 +476,9 @@ Additions found during implementation are merged into this list.
   serves every run of a batch, so the label has to travel with the request.
 - **Evidence**: the stock request shape was measured with pi 1.10.0 and the
   runner-generated `models.json` (`model`, `messages`, `stream`,
-  `stream_options`, `store`, `max_tokens`, `tools`, `reasoning_effort`). The
-  same pi with a `before_provider_request` extension produced rewrites of
-  `model`, `reasoning_effort`, `thinking`, `temperature`, `top_p`,
-  `max_tokens`, and `seed`, which the pinned proxy logged and neutralised.
+  `stream_options`, `store`, `max_tokens`, `tools`, `reasoning_effort`), in
+  turn 1 and in turn 2 after a bash tool call, with no rewrite. The same pi
+  with a `before_provider_request` extension produced rewrites of `model`,
+  `reasoning_effort`, `thinking`, `temperature`, `top_p`, `max_tokens`, and
+  `seed`, which the pinned proxy logged and neutralised.
   `tests/node/proxy-pin.test.mjs` and the Docker stub test pin these cases.

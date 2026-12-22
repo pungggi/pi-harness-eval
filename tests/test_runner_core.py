@@ -1877,5 +1877,54 @@ class DiffMetricsTests(unittest.TestCase):
             self.assertEqual(diff, eval_runner.DiffMetrics(0, 0, 3, True))
 
 
+class ContextLengthErrorDetailTests(unittest.TestCase):
+    @staticmethod
+    def _usage(stop_reason: str, message: str) -> eval_runner.UsageSummary:
+        return eval_runner.parse_jsonl_events(
+            [
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "content": [],
+                            "stopReason": stop_reason,
+                            "errorMessage": message,
+                        },
+                    }
+                ),
+                json.dumps({"type": "agent_settled", "aborted": False}),
+            ]
+        )
+
+    def test_context_length_messages_get_their_own_detail(self) -> None:
+        for message in (
+            "HTTP 400: This model's maximum context length is 128000 tokens. "
+            "However, you requested 130000 tokens.",
+            "HTTP 400: {'error': {'message': 'prompt is too long: 210500 tokens > 200000 "
+            "maximum', 'type': 'invalid_request_error', 'code': 'context_length_exceeded'}}",
+            "too many tokens in the request",
+            "Context window exceeded",
+        ):
+            with self.subTest(message=message[:48]):
+                usage = self._usage("error", message)
+                self.assertEqual(eval_runner.classify_error_detail(usage), "context_length")
+
+    def test_other_outcomes_stay_without_detail(self) -> None:
+        self.assertIsNone(
+            eval_runner.classify_error_detail(self._usage("error", "HTTP 500: upstream failure"))
+        )
+        self.assertIsNone(
+            eval_runner.classify_error_detail(self._usage("stop", "maximum context length"))
+        )
+        # The content filter keeps its own detail.
+        self.assertEqual(
+            eval_runner.classify_error_detail(
+                self._usage("error", "Provider finish_reason: content_filter")
+            ),
+            "provider content filter",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
