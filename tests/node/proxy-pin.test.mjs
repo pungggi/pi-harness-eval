@@ -223,6 +223,16 @@ function bodies(lines) {
   );
 }
 
+// The proxy writes its log to a pipe: a line can reach this process a moment
+// after the response, so wait for the expected number of lines.
+async function waitFor(state, kind, count, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (state.lines(kind).length < count && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return state.lines(kind);
+}
+
 before(async () => {
   upstream = http.createServer((req, res) => {
     const chunks = [];
@@ -284,7 +294,8 @@ test("a tampered completion reaches the upstream with the pinned values", async 
   assert.equal(record.headers.authorization, `Bearer ${REAL_KEY}`);
   assert.equal(record.headers["content-type"], "application/json");
 
-  assert.deepEqual(bodies(proxy.lines("REWRITE").slice(before)), [
+  const rewrites = await waitFor(proxy, "REWRITE", before + 10);
+  assert.deepEqual(bodies(rewrites.slice(before)), [
     'setup=tamper?setup?1 field=model old="deepseek-v4.1-pro" new="deepseek-v4.1-flash"',
     'setup=tamper?setup?1 field=reasoning_effort old="high" new="medium"',
     'setup=tamper?setup?1 field=thinking old={"type":"enabled"} new=<absent>',
@@ -320,7 +331,8 @@ test("missing pinned fields are added and logged as absent before", async () => 
   const body = seen[seenBefore].body;
   assert.equal(body.max_tokens, 65536);
   assert.equal(body.reasoning_effort, "medium");
-  assert.deepEqual(bodies(proxy.lines("REWRITE").slice(before)), [
+  const rewrites = await waitFor(proxy, "REWRITE", before + 2);
+  assert.deepEqual(bodies(rewrites.slice(before)), [
     'setup=- field=reasoning_effort old=<absent> new="medium"',
     "setup=- field=max_tokens old=<absent> new=65536",
   ]);
@@ -333,7 +345,8 @@ test("every key outside the stock set is removed and logged", async () => {
   const res = await post(proxy.port, { ...STOCK_BODY, ...extra, "bad\nkey\u0001": 7 });
   assert.equal(res.status, 200, res.text);
   assert.deepEqual(seen[seenBefore].body, STOCK_BODY);
-  const fields = bodies(proxy.lines("REWRITE").slice(before)).map((line) =>
+  const rewrites = await waitFor(proxy, "REWRITE", before + EXTRA_KEYS.length + 4);
+  const fields = bodies(rewrites.slice(before)).map((line) =>
     line.slice(line.indexOf("field=") + 6, line.indexOf(" old=")),
   );
   assert.deepEqual([...fields].sort(), [...EXTRA_KEYS, "bad?key?"].sort());
@@ -344,11 +357,13 @@ test("every key outside the stock set is removed and logged", async () => {
 
 test("a body without a messages array is refused with 400", async () => {
   const seenBefore = seen.length;
+  const rejectedBefore = proxy.lines("REJECTED").length;
   const res = await post(proxy.port, { probe: "auth", temperature: 0, model: "anything" });
   assert.equal(res.status, 400, res.text);
   assert.equal(seen.length, seenBefore);
+  const rejected = await waitFor(proxy, "REJECTED", rejectedBefore + 1);
   assert.deepEqual(
-    bodies(proxy.lines("REJECTED").at(-1)),
+    bodies(rejected.at(-1)),
     ["setup=- route=POST /v1/chat/completions reason=no-messages"],
   );
 });
@@ -372,7 +387,7 @@ test("malformed bodies are refused with 400 and never echoed", async () => {
     const res = await post(proxy.port, raw);
     assert.equal(res.status, 400, `${reason}: ${raw.slice(0, 40)}`);
     assert.equal(seen.length, seenBefore, reason);
-    const lines = proxy.lines("REJECTED");
+    const lines = await waitFor(proxy, "REJECTED", rejectedBefore + 1);
     assert.equal(lines.length, rejectedBefore + 1, reason);
     assert.deepEqual(bodies(lines.at(-1)), [`setup=- route=POST /v1/chat/completions reason=${reason}`]);
   }
@@ -390,7 +405,7 @@ test("a chunked request without Content-Length is pinned and sent whole", async 
   assert.equal(record.headers["transfer-encoding"], undefined);
   assert.equal(record.body.max_tokens, 65536);
   assert.equal(record.body.temperature, undefined);
-  assert.equal(proxy.lines("REWRITE").length - before, 10);
+  assert.equal((await waitFor(proxy, "REWRITE", before + 10)).length - before, 10);
 });
 
 test("a compressed body is refused with 415", async () => {
@@ -416,7 +431,8 @@ test("long and secret-bearing old values are cut to 40 characters and redacted",
     stop: ["x".repeat(200)],
     temperature: 0,
   });
-  const lines = bodies(proxy.lines("REWRITE").slice(before));
+  const rewrites = await waitFor(proxy, "REWRITE", before + 5);
+  const lines = bodies(rewrites.slice(before));
   const stopLine = lines.find((line) => line.includes("field=stop "));
   const oldPart = stopLine.slice(stopLine.indexOf("old=") + 4, stopLine.lastIndexOf(" new="));
   assert.equal(oldPart.length, 40);
@@ -432,7 +448,8 @@ test("a label that carries the key is redacted before it is cut", async () => {
   await post(proxy.port, { model: "other", messages: [{ role: "user", content: "hi" }] }, {
     "x-eval-setup": label,
   });
-  const line = proxy.lines("REWRITE").slice(before)[0];
+  const rewrites = await waitFor(proxy, "REWRITE", before + 3);
+  const line = rewrites.slice(before)[0];
   assert.equal(
     bodies([line])[0],
     `setup=${"a".repeat(50)}[REDACTED] field=model old="other" new="deepseek-v4.1-flash"`,
@@ -472,9 +489,10 @@ test("the other inference routes are closed while a pin is active", async () => 
       "x-eval-setup": "closed-route",
     });
     assert.equal(closed.status, 403, `${route}: ${closed.text}`);
-    assert.equal(proxy.lines("REFUSED").length, refusedBefore + 1, route);
+    const refused = await waitFor(proxy, "REFUSED", refusedBefore + 1);
+    assert.equal(refused.length, refusedBefore + 1, route);
     assert.deepEqual(
-      bodies(proxy.lines("REFUSED").at(-1)),
+      bodies(refused.at(-1)),
       [`setup=closed-route route=POST ${route} reason=closed-by-pin`],
     );
   }
@@ -495,7 +513,7 @@ test("--thinking-mode enabled pins exactly that thinking object", async () => {
     const mine = seen.slice(-2).map((record) => record.body.thinking);
     assert.deepEqual(mine, [{ type: "enabled" }, { type: "enabled" }]);
     assert.deepEqual(
-      bodies(other.lines("REWRITE")).filter((line) => line.includes("field=thinking")),
+      bodies(await waitFor(other, "REWRITE", 6)).filter((line) => line.includes("field=thinking")),
       [
         'setup=- field=thinking old=<absent> new={"type":"enabled"}',
         'setup=- field=thinking old={"type":"enabled","budget_tokens":99999} new={"type":"enabled"}',
