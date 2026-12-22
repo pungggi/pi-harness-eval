@@ -4,7 +4,7 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-22
 
 ### Added
 
