@@ -84,7 +84,10 @@ bash tool call (`system`, `user`, `assistant`, `tool`): `model`, `messages`,
 `stream`, `stream_options`, `store`, `max_tokens`, `tools`, `reasoning_effort`.
 The proxy wrote no `REWRITE` line for either turn. The official run adds the
 remaining proof: `proxy.log` of `stock-pi` must hold zero `REWRITE`, `REJECTED`,
-and `REFUSED` lines across all turns, the compaction turn included.
+and `REFUSED` lines across all turns, the compaction turn included. Lines that
+answer requests the agent itself sends (a body without `messages`, a closed or
+unknown route) are the proxy failing closed and do not count (D36; the official
+run 51386392995 is accepted under this reading).
 
 ## The setup label
 

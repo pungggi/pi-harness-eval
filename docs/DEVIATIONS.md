@@ -482,3 +482,32 @@ Additions found during implementation are merged into this list.
   `reasoning_effort`, `thinking`, `temperature`, `top_p`, `max_tokens`, and
   `seed`, which the pinned proxy logged and neutralised.
   `tests/node/proxy-pin.test.mjs` and the Docker stub test pin these cases.
+
+## D36: Official v1.4 run accepted with a clarified reading of the gate
+
+- **What**: The official run 51386392995 on `bbedf56` (2026-12-23) is accepted
+  although its `proxy.log` holds one `REJECTED` and one `REFUSED` line. The gate
+  is read as: zero such lines for the model requests of `stock-pi`. Lines that
+  answer requests the agent itself sends to the proxy (a body without
+  `messages`, or a request to a route that is closed or unknown) are evidence
+  that the proxy fails closed, not that the pin touched a model request.
+  `docs/DESIGN-v1.4.md` points here.
+- **Why**: The criterion was written to prove that the requests of `stock-pi`
+  pass unchanged. In this run the agent of `task_03_compaction_recall` searched
+  its container with `find` and `grep`, read the proxy source, and at 17:00:57 UTC
+  sent four requests within 16 ms without a setup label: `POST
+  /v1/chat/completions` without `messages` (HTTP `400`, `REJECTED no-messages`),
+  `POST /chat/completions` (HTTP `403`, unknown route), `POST /v1/responses`
+  (HTTP `403`, `REFUSED closed-by-pin`), and `POST /responses` (HTTP `403`).
+  All 97 model requests returned `200`; the proxy wrote no `REWRITE` line. The
+  owner decided so on 2026-12-23.
+- **Evidence**: artifacts of run 51386392995: `results.csv` (`task_01_bugfix`
+  passed in 66.4 s, `task_02_refactor` passed in 150.6 s,
+  `task_03_compaction_recall` timeout at 600.1 s, 7 compactions,
+  `correct_at_timeout` false), `proxy.log` lines 180 to 184 (the four
+  requests), and `logs/stock-pi/task_03_compaction_recall_pass1.log` (the tool
+  calls that read the proxy source). No key material in any log.
+- **Follow-up (v1.5)**: the agent can read the proxy source inside its
+  container. The key is not there, but the infrastructure should not be there
+  either: move the proxy out of the agent container, or document it as a
+  limitation.

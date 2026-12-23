@@ -4,7 +4,7 @@ All notable changes to `pi-harness-eval`. Format: Keep a Changelog, date format
 YYYY-MM-DD. A version marks a reviewed state of `main`; nothing is published
 beyond the repository itself.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-23
 
 ### Added
 
@@ -13,11 +13,23 @@ beyond the repository itself.
 - **Context-length error detail**: A provider message that reports an over-long prompt (`context length`, `maximum context`, `too many tokens`, and similar) now gives `error_detail=context_length` instead of an empty value.
 - **Scanner attention rules**: `scripts/scan_setup.py` reports `defaultThinkingLevel` and `modelThinkingLevels` in `settings.json` and a `before_provider_request` hook in JS/TS files as `attention` findings (`REQ_THINKING_LEVEL_DEFAULT`, `REQ_THINKING_LEVELS_PER_MODEL`, `REQ_PAYLOAD_REWRITE`): printed as `[ATTENTION]`, listed under `attention` in `--json`, never part of the exit code, never waived.
 - **Tests**: `tests/node/proxy-pin.test.mjs` starts the real proxy next to a recording upstream (tampered, stock, missing-field, every removed key, the `400`, `403`, `413`, and `415` refusals, duplicate keys, chunked bodies, truncation and redaction, the label cut, thinking-mode, a pinned temperature, the alternate output-limit field, no-pin, and invalid-pin cases) and runs inside the Python suite through `tests/test_proxy_pin_node.py`. `tests/test_request_pin.py` covers the pin derivation, the label header, the proxy command, the unsupported output-limit field, and that a setup's `samplingParamsByThinkingLevel` does not survive the merge. `tests/test_runner_core.py` covers `error_detail=context_length`. The fake-docker run asserts the `EVAL_PIN` argument and the label header per setup. A Docker stub test sends what a `before_provider_request` hook returns and asserts the upstream saw the stock request and that `proxy.log` has the seven `REWRITE` lines; the stub's other proxy probes now send stock-shaped completions, because bodies without `messages` are refused.
-- **Documentation**: README sections `Logs`, `Security model`, `Reviewing a submission`, and `Limitations`; `docs/DESIGN-v1.4.md` with the pinned-values table; deviation D35.
+- **Documentation**: README sections `Logs`, `Security model`, `Reviewing a submission`, and `Limitations`; `docs/DESIGN-v1.4.md` with the pinned-values table; deviations D35 and D36.
 
 ### Changed
 
 - **Scanner output**: `--json` gains an `attention` list, and the text summary ends with the number of attention findings.
+
+Official run on commit `bbedf56` (E2E Eval workflow run 51386392995 in this
+repository, 2026-12-23): `stock-pi` passed 2 of 3 tasks (66.7 %, 95 % Wilson
+interval 20.8 to 93.9). `task_01_bugfix` passed in 66.4 s, `task_02_refactor` in
+150.6 s. `task_03_compaction_recall` timed out at 600 s after 7 completed
+compactions; 2 of its 13 hidden tests passed, the ten recall tests failed, and
+`correct_at_timeout` is false. All 97 model requests went through the proxy and
+returned 200; the proxy wrote no `REWRITE` line. One `REJECTED` and one `REFUSED`
+line answer four requests that the agent itself sent to the proxy at 17:00:57 UTC
+after reading the proxy source in its container: a body without `messages`
+(HTTP 400) and requests to routes that are closed or unknown (HTTP 403). The
+owner accepted the run with this reading of the gate (D36).
 
 ## [0.4.0] - 2026-12-22
 
