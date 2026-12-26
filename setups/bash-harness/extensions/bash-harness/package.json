@@ -1,6 +1,6 @@
 {
   "dependencies": {
-    "sh-syntax": "^0.8.7"
+    "sh-syntax": "0.8.7"
   },
   "type": "module"
 }

@@ -1,9 +1,6 @@
 import { conversationTokens, toolBudget } from './tool-budget.ts';
 import { Type } from 'typebox';
-import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { readFile, rename } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { estimateTokens, createReadToolDefinition, detectSupportedImageMimeTypeFromFile } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
@@ -11,22 +8,13 @@ import { panel, renderInput, renderTranscript, type Row } from './tui.ts';
 import { parse } from './protocol.ts';
 import { Blocks, jobSummary } from './history.ts';
 import { run, type Piece, type Job } from './bash.ts';
-import { hashRead, plainRead } from './hashread.ts';
+import { plainRead } from './hashread.ts';
 
 type Mode = 'temporary' | 'append' | 'trunc' | 'pin-only' | 'split';
 const editPrompt = (mode: Mode) => `Small tasks: aim for two calls. Be concise.
-1. Read just the files to change directly, one rg -n '^' FILE each. No preliminary listing.
-2. Batch changes and run tests. Use cat heredocs for new files/rewrites. For patches use edit (Ruby), not Python/sed/ed. Only delete and insert; one insert per block of text, ORIGINAL line numbers:
-edit FILE <<'RB'
-delete 8..12
-insert 8, %q{first line
-second line}
-insert 3, 'before line 3'
-RB
-edit shows updated lines ±5${mode === 'pin-only' ? ' via #!read [ID]' : ''}; don't reread.`;
-
-const backgroundPrompt = `End the last statement with & for background execution. #!wait [ID] waits; #!jobs lists jobs.
-Optional bash-harness guide: bh skill.`;
+1. Read relevant files directly with cat or grep -n.
+2. Batch changes and run tests. Use cat heredocs for new files/rewrites and python3 for patches.`;
+const backgroundPrompt = `End the last statement with & for background execution. #!wait [ID] waits; #!jobs lists jobs.`;
 const prompt = (mode: Mode) => mode === 'append' ? `Pass raw directives at column one with real newlines, no fences or prose.
 #!bash: Blocks run in parallel, statements sequentially in one shell per block. Never run find /. Nonzero exit continues (use &&); timeout (60s per statement, override: #!bash 100sec) or 1 MiB output stops the block.
 Run 001 to repeat block 001. Saved stdout+stderr for [002]: "$OUTPUT/002" (survives tool purge).
@@ -114,31 +102,6 @@ export function install(pi: ExtensionAPI, mode: Mode) {
     jobs.clear();
     return saved.close();
   });
-  pi.on('before_agent_start', async (event, ctx) => {
-    if (event.messageType === 'custom' ||
-        ctx.sessionManager.getBranch().some(e => e.type === 'message' && e.message.role === 'user')) return;
-    const bh = fileURLToPath(new URL('./bin/bh', import.meta.url));
-    const names = [...new Set(event.prompt.match(/(?:[\w.-]+\/)*[\w.-]+\.(?:rb|py|c|h|cc|cpp|cxx|hpp|hh|hxx|cs)\b/gi))];
-    const words = [...new Set(event.prompt.toLowerCase().match(/[a-z_]\w*/g))].join(' ').slice(0, 20000);
-    const summarize = async (args: string[]) => {
-      const env = args.length ? { ...process.env, BH_SUMMARY_AUTO: '1', BH_READ_DIR: saved && resolve(saved.dir, 'initial-reads') } : { ...process.env, BH_SUMMARY_WORDS: words };
-      const { stdout } = await promisify(execFile)(bh, ['summary', ...args], { cwd: ctx.cwd, env, timeout: 3000 })
-        .catch(() => ({ stdout: '' }));
-      const command = ['bh', 'summary', ...args].join(' ');
-      return stdout.trim() ? `${ctx.cwd} $ ${command}\n${stdout}` : '';
-    };
-    const outputs = await Promise.all([names.length ? summarize(names) : '', summarize([])]);
-    const stdout = outputs.join('').trimEnd();
-    if (!stdout) return;
-    if (saved && outputs[0] && outputs[0].length <= 20000) {
-      await rename(resolve(saved.dir, 'initial-reads'), resolve(saved.dir, 'reads')).catch(() => {});
-    }
-    const summary = stdout.length > 20000 ? stdout.slice(0, 20000) + '\n… truncated' : stdout;
-    return { message: {
-      customType: 'bh-summary', display: false,
-      content: summary,
-    } };
-  });
   pi.on('before_agent_start', (event) => {
     activateTools();
     return { systemPrompt: event.systemPrompt.replace(/(?:^|\n)<docs>\nPi documentation [\s\S]*?\n<\/docs>(?=\n|$)/, '') + '\n\n' + prompt(mode) +
@@ -185,11 +148,6 @@ export function install(pi: ExtensionAPI, mode: Mode) {
       return { ...m, content: typeof m.content === 'string' ? header + m.content :
         [{ type: 'text' as const, text: header }, ...m.content] };
     }) };
-  });
-  pi.on('before_provider_request', ({ payload }) => {
-    if (!transient.length) return;
-    const request = payload as { instructions?: string };
-    return { ...request, instructions: [request.instructions, ...transient].filter(Boolean).join('\n') };
   });
   const parameters = Type.Object({ input: Type.String() }, { additionalProperties: false });
   pi.registerTool<typeof parameters, { rows: Row[] }>({
@@ -260,7 +218,7 @@ export function install(pi: ExtensionAPI, mode: Mode) {
       await Promise.all(blocks.map(async (b, i) => {
         if (!b.read) return;
         const { path, first, last } = b.read;
-        results[i] = [`${headers[i]}\n${await (b.mode === 'readhash' ? hashRead : plainRead)({ path: saved.resolve(path), first, last }, ctx.cwd, signal)}`];
+        results[i] = [`${headers[i]}\n${await plainRead({ path: saved.resolve(path), first, last }, ctx.cwd, signal)}`];
       }));
       const images = await Promise.all(blocks.map(async (b, i) => {
         if (!b.image) return [];

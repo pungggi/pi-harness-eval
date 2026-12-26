@@ -1,1 +1,40 @@
-{}
+{
+  "bash-harness": [
+    {
+      "rule": "PROC_SPAWN_EXEC",
+      "path": "extensions/bash-harness/bash.ts",
+      "sha256": "cfe7c904ca81237a0def952677b2945d67ee25a2e44a394d55144ca1ad442207",
+      "reason": "2026-12-26: Runs the Python command supervisor via Pi's exec API inside the agent container."
+    },
+    {
+      "rule": "ENV_ACCESS",
+      "path": "extensions/bash-harness/bash.ts",
+      "sha256": "cfe7c904ca81237a0def952677b2945d67ee25a2e44a394d55144ca1ad442207",
+      "reason": "2026-12-26: Extends PATH to replay numbered Bash blocks."
+    },
+    {
+      "rule": "PROC_SPAWN_EXEC",
+      "path": "extensions/bash-harness/capture.py",
+      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
+      "reason": "2026-12-26: Starts the Bash subprocess supervised by capture.py."
+    },
+    {
+      "rule": "PROC_SPAWN_EXEC",
+      "path": "extensions/bash-harness/capture.py",
+      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
+      "reason": "2026-12-26: Connects the supervised Bash process to the output capture pipe."
+    },
+    {
+      "rule": "ENV_ACCESS",
+      "path": "extensions/bash-harness/capture.py",
+      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
+      "reason": "2026-12-26: Inherits the agent environment and adds control and acknowledgement pipe descriptors."
+    },
+    {
+      "rule": "ENV_ACCESS",
+      "path": "extensions/bash-harness/capture.py",
+      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
+      "reason": "2026-12-26: Reads OUTPUT to store command logs in the session directory."
+    }
+  ]
+}
