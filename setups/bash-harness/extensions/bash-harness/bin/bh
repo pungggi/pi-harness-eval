@@ -1,0 +1,7 @@
+#!/bin/bash
+bin=$(dirname "$(readlink -f "$0")")
+export RIA_COMMAND_NAME=bh
+if [[ -f "$bin/ria.dist.rb" ]]; then
+  exec ruby "$bin/ria.dist.rb" --riafile "$bin/Riafile" "$@"
+fi
+exec ria --riafile "$bin/Riafile" "$@"
