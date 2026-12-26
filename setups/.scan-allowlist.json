@@ -3,38 +3,56 @@
     {
       "rule": "PROC_SPAWN_EXEC",
       "path": "extensions/bash-harness/bash.ts",
-      "sha256": "cfe7c904ca81237a0def952677b2945d67ee25a2e44a394d55144ca1ad442207",
-      "reason": "2026-12-26: Runs the Python command supervisor via Pi's exec API inside the agent container."
+      "reason": "2026-12-26: Runs the Python command supervisor via Pi's exec API inside the agent container.",
+      "snippet": "const { stdout, stderr, code, truncated } = await exec('env', ["
     },
     {
       "rule": "ENV_ACCESS",
       "path": "extensions/bash-harness/bash.ts",
-      "sha256": "cfe7c904ca81237a0def952677b2945d67ee25a2e44a394d55144ca1ad442207",
-      "reason": "2026-12-26: Extends PATH to replay numbered Bash blocks."
+      "reason": "2026-12-26: Extends PATH to replay numbered Bash blocks.",
+      "snippet": "`OUTPUT=${join(saved.dir, 'output')}`, `PATH=${saved.dir}:${tools}:${process.env.PATH}`,"
     },
     {
       "rule": "PROC_SPAWN_EXEC",
       "path": "extensions/bash-harness/capture.py",
-      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
-      "reason": "2026-12-26: Starts the Bash subprocess supervised by capture.py."
+      "reason": "2026-12-26: Starts the Bash subprocess supervised by capture.py.",
+      "snippet": "shell = subprocess.Popen("
     },
     {
       "rule": "PROC_SPAWN_EXEC",
       "path": "extensions/bash-harness/capture.py",
-      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
-      "reason": "2026-12-26: Connects the supervised Bash process to the output capture pipe."
+      "reason": "2026-12-26: Connects the supervised Bash process to the output capture pipe.",
+      "snippet": "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,"
     },
     {
       "rule": "ENV_ACCESS",
       "path": "extensions/bash-harness/capture.py",
-      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
-      "reason": "2026-12-26: Inherits the agent environment and adds control and acknowledgement pipe descriptors."
+      "reason": "2026-12-26: Inherits the agent environment and adds control and acknowledgement pipe descriptors.",
+      "snippet": "env={**os.environ, '_BH_CONTROL': str(notify), '_BH_ACK': str(wait)})"
     },
     {
       "rule": "ENV_ACCESS",
       "path": "extensions/bash-harness/capture.py",
-      "sha256": "86dcabb99f9aab9a34e8fe047f5e70829936e721a1240d8947d938f026d76884",
-      "reason": "2026-12-26: Reads OUTPUT to store command logs in the session directory."
+      "reason": "2026-12-26: Reads OUTPUT to store command logs in the session directory.",
+      "snippet": "path = Path(os.environ['OUTPUT']) / ids[len(records)]"
+    },
+    {
+      "rule": "PROC_CHILD_PROCESS",
+      "path": "extensions/bash-harness/index.ts",
+      "sha256": "0af6a445965d1322c034385fbef30974735e56e23a0b41d9b7f6f6d4996b2906",
+      "reason": "2026-12-26: Runs the bundled bh summary command with execFile, without a shell."
+    },
+    {
+      "rule": "ENV_ACCESS",
+      "path": "extensions/bash-harness/index.ts",
+      "sha256": "0af6a445965d1322c034385fbef30974735e56e23a0b41d9b7f6f6d4996b2906",
+      "reason": "2026-12-26: Passes task keywords and the read cache directory to bh summary."
+    },
+    {
+      "rule": "NET_SHELL_TOOL",
+      "path": "hooks/setup.sh",
+      "sha256": "83e097a1490af05713c2f9b1277799853601be99e13b7a5466d72201a9ad7260",
+      "reason": "2026-12-26: Downloads pinned Debian Ruby and ripgrep packages before agent startup. SHA256 verified before extraction."
     }
   ]
 }

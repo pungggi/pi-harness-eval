@@ -1,0 +1,5 @@
+#!/bin/bash
+usr=/pi-agent/extensions/bash-harness/runtime/usr
+export LD_LIBRARY_PATH="$usr/lib/x86_64-linux-gnu"
+export RUBYLIB="$usr/lib/ruby/3.1.0:$LD_LIBRARY_PATH/ruby/3.1.0"
+exec "$usr/bin/ruby3.1" --disable-gems "$@"

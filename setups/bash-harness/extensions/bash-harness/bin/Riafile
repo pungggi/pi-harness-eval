@@ -1,0 +1,230 @@
+require 'set'
+base = __dir__
+here = ENV.fetch('RIA_PWD', Dir.pwd)
+
+cmd 'skill' do # bash-harness の利用ガイド
+  puts <<~'GUIDE'
+    Small tasks: aim for two calls. Be concise.
+    1. Read only missing implementation and test files together in ONE call. If already provided, edit directly. Prefer whole files over extra round trips. No preliminary listing.
+    2. In ONE call: add regression tests, reproduce failure, implement the fix, run tests and check the diff. Split only when intermediate results are needed.
+
+    Reading: bh view FILE:1-30 FILE:4- FILE FILE:-40 (last 40), or FILE 10-20 35+5 -10. bh summary [DIR|FILE|NAME...] (directory or ambiguous name: file map; unique file: full below 10kB, otherwise definitions). Prefer bh search [-40] PATTERN [PATH...] over rg | head. $SCRATCH persists across blocks.
+    For tests/builds/benchmarks prefer bh check COMMAND... over COMMAND 2>&1 | tail or COMMAND | tee. It saves the full log, preserves exit status and prints the last 15 lines plus, on failure, the first 5 error/fail/panic matches with context.
+    Use bh gcheck for git status --short, diff --stat and diff --check. For other output pipe to bh clipout [LINES] [WIDTH] (negative lines = tail).
+    Use cat heredocs for new files/rewrites. For patches use bh edit (Ruby), not Python/sed/ed. Prefer delete + insert, one insert per block of text, ORIGINAL 1-based line numbers.
+    sub LINE, 'old', 'new' requires 3 arguments. Only for one word to one word (no whitespace); first match per line. LINE is a source line number or array of line numbers, not a count. Use delete + insert for everything else. Use %q{} for balanced text or a quoted heredoc for unmatched braces:
+    bh edit FILE <<'RB'
+    delete 8..12
+    insert 8, <<'TEXT'
+    function example() {
+      return true;
+    TEXT
+    insert 3, %q{first line
+    second line}
+    RB
+    bh edit shows updated lines ±5; don't reread. Use bh edit -q FILE for silent success or bh edit -n N FILE for ±N context lines (0: changed lines only).
+
+    End the last statement with & to return with a PID instead of waiting. For long checks run bh check COMMAND... & then use #!wait [002] with the returned statement ID instead of polling "$OUTPUT/002" (live or saved stdout+stderr).
+    Detached completions appear once on a subsequent harness result. #!jobs lists running and finished background jobs. #!history [substring] shows the last 40 matching completed commands (first line, case-sensitive); session index: "$OUTPUT/index.jsonl". Use #!read [ID] for output.
+  GUIDE
+end
+
+list_files = lambda do |dir|
+  paths = IO.popen(['rg', '--files', '-0', '--', dir], &:read).split("\0")
+  exit $?.exitstatus if $?.exitstatus > 1
+  paths.map { |p| p.delete_prefix('./') }.sort
+end
+
+resolve_files = lambda do |name, files|
+  name = name.delete_prefix('./')
+  return [name] if files.include?(name)
+  matches = files.select { |p| p.end_with?("/#{name}") }
+  next matches unless matches.empty?
+  base = File.basename(name)
+  matches = files.select { |p| File.basename(p) == base }
+  next matches unless matches.empty?
+  ext = File.extname(base)
+  stem = File.basename(base, ext)
+  if ext.empty?
+    matches = files.select { |p| File.basename(p, '.*') == stem }
+    next matches unless matches.empty?
+  end
+  files.select { |p| (ext.empty? || File.extname(p) == ext) && File.basename(p, '.*').include?(stem) }
+end
+
+overview = lambda do |files, words = []|
+  unless words.empty?
+    files = files.partition do |p|
+      stem = File.basename(p, '.*').downcase
+      words.include?(stem) || words.include?(stem.delete_prefix('test_'))
+    end.flatten
+  end
+  files.group_by { |p| File.dirname(p) }.each do |dir, group|
+    kb = group.sum { |p| File.size(p) }.fdiv(1000).ceil
+    names = group.first(3).map { |p| "#{File.basename(p)}(#{File.foreach(p, mode: 'rb').count})" }
+    names << '...' if group.size > 3
+    puts "[#{dir}] #{group.size}files #{kb}KB #{names.join(' ')}"
+  end
+end
+
+already_read = lambda do |path|
+  dir = ENV['BH_READ_DIR']
+  next false unless dir
+  require 'digest'
+  require 'fileutils'
+  FileUtils.mkdir_p(dir)
+  key = File.join(dir, Digest::SHA256.hexdigest(File.expand_path(path)))
+  digest = Digest::SHA256.file(path).hexdigest
+  if File.exist?(key) && File.read(key) == digest
+    puts "== #{path} (unchanged, already read; bh view #{path}:1- to reread) =="
+    next true
+  end
+  File.write(key, digest)
+  false
+end
+
+cmd 'summary', opt: '[<paths...>]' do |paths| # フォルダ目次、一意ファイルは10kB未満なら全文、以上なら定義一覧
+  Dir.chdir(here) do
+    paths = ['.'] if paths.empty?
+    files = nil
+    seen = {}
+    auto = ENV['BH_SUMMARY_AUTO']
+    paths.uniq.each do |name|
+      if !auto && File.directory?(name)
+        words = ENV.fetch('BH_SUMMARY_WORDS', '').split.to_set
+        if !words.empty?
+          tracked = IO.popen(['git', 'ls-files', '-z', '--', name], err: File::NULL, &:read)
+          sources = tracked.split("\0").select { |p| File.file?(p) } if $?.success?
+        end
+        sources ||= list_files.call(name)
+        overview.call(sources.grep(/\.(rb|py|c|h|cc|cpp|cxx|hpp|hh|hxx|cs)\z/i), words)
+        next
+      end
+      matches = !auto && File.file?(name) ? [name] : resolve_files.call(name, files ||= list_files.call('.'))
+      if matches.size != 1
+        warn "not found: #{name}" if matches.empty? && !auto
+        overview.call(matches)
+        next
+      end
+      path = matches.first
+      next if seen[File.expand_path(path)]
+      seen[File.expand_path(path)] = true
+      full = File.size(path) < 10_000
+      next if full && already_read.call(path)
+      puts "== #{path} (#{File.foreach(path, mode: 'rb').count}lines#{', index' unless full}) =="
+      pattern = case File.extname(path).downcase
+      when '.rb' then /^\s*(?:class|module|def|attr_\w+)\s+/
+      when '.py' then /^\s*(?:class|(?:async\s+)?def)\s+/
+      else
+        %r{^\s*(?:
+          (?:\w+\s+)*(?:class|struct|enum|interface|namespace|record|union)\s+\w+
+          | \#\s*define\s+\w+
+          | (?!if\b|for\b|while\b|switch\b|return\b|throw\b|catch\b|using\b)
+            (?:[\w:<>?,\[\]]+[\s*&]+)+[~\w:]+(?:<[^()]+>)?\s*\(
+        )}x
+      end
+      File.foreach(path, encoding: 'UTF-8').with_index(1) do |line, n|
+        line = line.scrub
+        puts "#{n}:#{full ? line : line.strip}" if full || pattern.match?(line)
+      end
+    end
+  end
+end
+
+cmd 'view', opt: '<args...>' do |args| # FILE[:10-20] FILE:30- FILE:-10、従来の FILE 10-20 30+5 も可
+  requests = []
+  args.each do |arg|
+    if !requests.empty? && arg.match?(/\A(?:\d+(?:-\d*|\+\d+)?|-\d+)\z/)
+      requests.last[1] << arg
+    elsif arg =~ /\A(.+):(\d+(?:-\d*|\+\d+)?|-\d+)\z/
+      requests << [$1, [$2]]
+    else
+      requests << [arg, []]
+    end
+  end
+  Dir.chdir(here) do
+    files = nil
+    failed = false
+    requests.each do |file, ranges|
+      matches = File.file?(file) ? [file] : resolve_files.call(file, files ||= list_files.call('.'))
+      if matches.size != 1
+        warn "not found: #{file}" if matches.empty?
+        overview.call(matches)
+        failed = true
+        next
+      end
+      lines = File.readlines(matches.first)
+      next if ranges.empty? && already_read.call(matches.first)
+      puts "== #{matches.first} (#{lines.size}lines#{", #{ranges.join(' ')}" unless ranges.empty?}) =="
+      ranges = ['1-'] if ranges.empty?
+      ranges.each do |spec|
+        window = case spec
+        when /\A(\d+)-(\d*)\z/ then $1.to_i..($2.empty? ? lines.size : $2.to_i)
+        when /\A(\d+)\+(\d+)\z/ then $1.to_i...($1.to_i + $2.to_i)
+        when /\A-(\d+)\z/ then [1, lines.size - $1.to_i + 1].max..lines.size
+        else spec.to_i..spec.to_i
+        end
+        abort 'line numbers start at 1' if window.begin < 1
+        window.each do |n|
+          break if n > lines.size
+          puts "#{n}:#{lines[n-1]}"
+        end
+      end
+    end
+    exit 1 if failed
+  end
+end
+
+cmd 'edit', opt: '<args...>' do |args| # edit [-q] [-n N] FILE。標準入力は既存の Ruby DSL
+  exec File.join(base, 'edit'), *args, chdir: here
+end
+
+clip = lambda do |io, count, width|
+  size = count.abs
+  rows = []
+  total = 0
+  io.each_line do |line|
+    if count.negative? || total < size
+      line = line.chomp
+      rows << (line.size > width ? line[0, width-1] + '…' : line)
+      rows.shift if rows.size > size
+    end
+    total += 1
+  end
+  omitted = "... #{total - rows.size} lines omitted" if total > rows.size
+  puts omitted if omitted && count.negative?
+  puts rows
+  puts omitted if omitted && count.positive?
+end
+
+cmd 'clipout', opt: '[<args...>]' do |args| # [行数=40] [幅=200] 負数で末尾
+  clip.call(STDIN, Integer(args[0] || 40), Integer(args[1] || 200))
+end
+
+cmd 'search', opt: '<args...>' do |args| # [-件数] PATTERN [PATH...] と rg オプション
+  count = args.first.match?(/\A-\d+\z/) ? -Integer(args.shift) : 40
+  args << '.' if args.size == 1
+  IO.popen(['rg', '-n', *args], chdir: here, in: File::NULL) { |io| clip.call(io, count, 200) }
+  exit $?.exitstatus
+end
+
+cmd 'gcheck' do # Git の変更一覧・統計・空白チェック
+  system 'git', 'status', '--short', chdir: here
+  system 'git', 'diff', '--stat', chdir: here
+  exec 'git', 'diff', '--check', chdir: here
+end
+
+cmd 'check', opt: '<args...>' do |args| # コマンドの全出力を保存し、末尾と失敗箇所を表示
+  require 'tempfile'
+  log = Tempfile.create(['check-', '.log'], ENV['SCRATCH'])
+  puts "log: #{log.path}"
+  STDOUT.flush
+  system([args.first, args.first], *args.drop(1), chdir: here, out: log, err: [:child, :out])
+  status = $?
+  log.rewind
+  unless status.success?
+    system 'rg', '-i', '-n', '-m', '5', '-C', '2', '--max-columns', '240', '--max-columns-preview', 'error|fail|panic', log.path
+  end
+  clip.call(log, -15, 240)
+  exit(status.exitstatus || 128 + status.termsig)
+end
