@@ -22,7 +22,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 from urllib.parse import urlsplit
 import uuid
 
@@ -151,16 +152,16 @@ class ResultRow:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     first_prompt_tokens: int = 0
-    cost_input_usd: Optional[float] = None
-    cost_output_usd: Optional[float] = None
+    cost_input_usd: float | None = None
+    cost_output_usd: float | None = None
     model: str = ""
     pi_version: str = ""
     compactions: int = 0
-    lines_added: Optional[int] = None
-    lines_deleted: Optional[int] = None
-    files_changed: Optional[int] = None
-    tests_touched: Optional[bool] = None
-    correct_at_timeout: Optional[bool] = None
+    lines_added: int | None = None
+    lines_deleted: int | None = None
+    files_changed: int | None = None
+    tests_touched: bool | None = None
+    correct_at_timeout: bool | None = None
     tokens_estimated: bool = False
     error_detail: str = ""
 
@@ -184,14 +185,14 @@ class UsageSummary:
     cache_read_tokens: int
     cache_write_tokens: int
     first_prompt_tokens: int
-    final_stop_reason: Optional[str]
+    final_stop_reason: str | None
     saw_agent_settled: bool
     agent_settled_aborted: bool
     auto_retry_failed: bool
     compactions: int = 0
     estimated_partial_output_tokens: int = 0
-    final_raw_stop_reason: Optional[str] = None
-    final_error_message: Optional[str] = None
+    final_raw_stop_reason: str | None = None
+    final_error_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -208,25 +209,25 @@ class SetupStats:
     has_missing_cost: bool = False
 
     @property
-    def pass_rate(self) -> Optional[float]:
+    def pass_rate(self) -> float | None:
         if self.completed_runs == 0:
             return None
         return (self.passed_runs / self.completed_runs) * 100.0
 
     @property
-    def avg_time(self) -> Optional[float]:
+    def avg_time(self) -> float | None:
         if self.completed_runs == 0:
             return None
         return self.total_duration / self.completed_runs
 
     @property
-    def avg_tokens(self) -> Optional[float]:
+    def avg_tokens(self) -> float | None:
         if self.completed_runs == 0:
             return None
         return self.total_tokens / self.completed_runs
 
     @property
-    def cost_per_solve(self) -> Optional[float]:
+    def cost_per_solve(self) -> float | None:
         if (
             self.completed_runs == 0
             or self.passed_runs == 0
@@ -236,7 +237,7 @@ class SetupStats:
         return self.total_cost_usd / self.passed_runs
 
 
-def parse_optional_price(name: str, raw: Optional[str]) -> Optional[float]:
+def parse_optional_price(name: str, raw: str | None) -> float | None:
     """Parse an optional non-negative finite USD-per-1M-tokens env var."""
     if raw is None or raw.strip() == "":
         return None
@@ -255,8 +256,8 @@ def parse_optional_price(name: str, raw: Optional[str]) -> Optional[float]:
 
 
 def load_pricing_from_env(
-    environ: Optional[Mapping[str, str]] = None,
-) -> Optional[PricingConfig]:
+    environ: Mapping[str, str] | None = None,
+) -> PricingConfig | None:
     """Load optional EVAL_PRICE_* config; return None unless input and output are set."""
     env = os.environ if environ is None else environ
     p_input = parse_optional_price("EVAL_PRICE_INPUT", env.get("EVAL_PRICE_INPUT"))
@@ -284,8 +285,8 @@ def compute_run_costs(
     output_tokens: int,
     cache_read_tokens: int,
     cache_write_tokens: int,
-    pricing: Optional[PricingConfig],
-) -> tuple[Optional[float], Optional[float]]:
+    pricing: PricingConfig | None,
+) -> tuple[float | None, float | None]:
     """Compute (cost_input_usd, cost_output_usd) from runner token counts."""
     if pricing is None:
         return None, None
@@ -298,7 +299,7 @@ def compute_run_costs(
     return cost_input, cost_output
 
 
-def scrub_secret(text: str, secret: Optional[str]) -> str:
+def scrub_secret(text: str, secret: str | None) -> str:
     """Replace any non-empty secret value in text with [REDACTED]."""
     if secret:
         return text.replace(secret, "[REDACTED]")
@@ -312,7 +313,7 @@ class UpstreamUrl:
     raw: str
     scheme: str
     hostname: str
-    port: Optional[int]
+    port: int | None
     base_path: str
     proxy_base_url: str
 
@@ -385,7 +386,7 @@ def validate_pids_limit(value: int) -> int:
     return value
 
 
-def validate_memory_limit(value: Optional[str]) -> Optional[str]:
+def validate_memory_limit(value: str | None) -> str | None:
     """Validate optional --memory limit string."""
     if value is None:
         return None
@@ -395,7 +396,7 @@ def validate_memory_limit(value: Optional[str]) -> Optional[str]:
     return stripped
 
 
-def validate_cpus_limit(value: Optional[str]) -> Optional[str]:
+def validate_cpus_limit(value: str | None) -> str | None:
     """Validate optional --cpus limit as a positive finite float string."""
     if value is None:
         return None
@@ -418,7 +419,7 @@ def validate_hook_timeout(value: int) -> int:
     return value
 
 
-def parse_optional_idle_timeout_sec(raw: Optional[str]) -> Optional[str]:
+def parse_optional_idle_timeout_sec(raw: str | None) -> str | None:
     """Validate optional EVAL_PROXY_IDLE_TIMEOUT_SEC env var."""
     if raw is None or raw.strip() == "":
         return None
@@ -437,7 +438,7 @@ def parse_optional_idle_timeout_sec(raw: Optional[str]) -> Optional[str]:
 
 
 def make_agent_env(
-    base_env: Optional[Mapping[str, str]] = None,
+    base_env: Mapping[str, str] | None = None,
     dummy_key: str = DUMMY_API_KEY,
 ) -> dict[str, str]:
     """Return a copy of the environment with EVAL_API_KEY replaced by a dummy value."""
@@ -453,7 +454,7 @@ def _int_field(mapping: dict[str, Any], key: str) -> int:
     return int(value)
 
 
-def parse_filter_arg(raw: str) -> Optional[list[str]]:
+def parse_filter_arg(raw: str) -> list[str] | None:
     """Parse --setups / --tasks filter strings; return None for 'all'."""
     stripped = raw.strip()
     if not stripped:
@@ -467,7 +468,7 @@ def parse_filter_arg(raw: str) -> Optional[list[str]]:
 
 
 def discover_setups(
-    setups_dir: Path, filter_names: Optional[list[str]] = None
+    setups_dir: Path, filter_names: list[str] | None = None
 ) -> list[str]:
     """Discover setup directories, placing stock-pi first and sorting the rest."""
     if not setups_dir.is_dir():
@@ -499,7 +500,7 @@ def discover_setups(
 
 
 def discover_tasks(
-    tasks_dir: Path, filter_names: Optional[list[str]] = None
+    tasks_dir: Path, filter_names: list[str] | None = None
 ) -> list[str]:
     """Discover task directories sorted alphabetically."""
     if not tasks_dir.is_dir():
@@ -642,8 +643,8 @@ def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str
 
 
 def load_task_agent_settings(
-    task_dir: Path, model_id: Optional[str] = None
-) -> Optional[dict[str, Any]]:
+    task_dir: Path, model_id: str | None = None
+) -> dict[str, Any] | None:
     """Load optional tasks/<task>/agent-settings.json and optionally resolve model key."""
     settings_path = task_dir / TASK_AGENT_SETTINGS_FILENAME
     if not settings_path.exists():
@@ -685,7 +686,7 @@ def load_task_requirements(task_dir: Path) -> int:
 def merge_task_settings_into_agent_dir(
     setup_dir: Path,
     agent_dir: Path,
-    task_settings: Optional[dict[str, Any]],
+    task_settings: dict[str, Any] | None,
 ) -> None:
     """Write merged settings.json into agent_dir when task_settings is provided."""
     if task_settings is None:
@@ -741,7 +742,7 @@ def _substitute_placeholders(value: Any, replacements: dict[str, str]) -> Any:
 def _apply_thinking_mode(
     eval_doc: dict[str, Any],
     model_id: str,
-    thinking_mode: Optional[str],
+    thinking_mode: str | None,
 ) -> None:
     """Set samplingParams.thinking on the generated eval model entry when requested."""
     if thinking_mode is None:
@@ -785,7 +786,7 @@ def _apply_thinking_mode(
 def build_eval_models_doc(
     base_url: str,
     model_id: str,
-    thinking_mode: Optional[str] = None,
+    thinking_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build the default eval provider models.json document."""
     doc: dict[str, Any] = {
@@ -835,7 +836,7 @@ def load_models_template(
     template_path: Path,
     base_url: str,
     model_id: str,
-    thinking_mode: Optional[str] = None,
+    thinking_mode: str | None = None,
 ) -> dict[str, Any]:
     """Load and validate a --models-template file with placeholder substitution."""
     if not template_path.is_file():
@@ -859,10 +860,10 @@ def load_models_template(
 def generate_models_json(
     base_url: str,
     model_id: str,
-    setup_models_path: Optional[Path] = None,
-    template_path: Optional[Path] = None,
-    thinking_mode: Optional[str] = None,
-    setup_name: Optional[str] = None,
+    setup_models_path: Path | None = None,
+    template_path: Path | None = None,
+    thinking_mode: str | None = None,
+    setup_name: str | None = None,
 ) -> dict[str, Any]:
     """Generate final models.json content where the eval provider always wins.
 
@@ -923,7 +924,7 @@ def build_request_pin(
     models_doc: dict[str, Any],
     model_id: str,
     *,
-    thinking: Optional[str] = None,
+    thinking: str | None = None,
 ) -> dict[str, Any]:
     """Values the proxy enforces on every chat completion of the eval model.
 
@@ -962,7 +963,7 @@ def build_request_pin(
     if isinstance(by_level, dict) and isinstance(by_level.get(level), dict):
         sampling.update(by_level[level])
 
-    reasoning_effort: Optional[str] = None
+    reasoning_effort: str | None = None
     if entry.get("reasoning") and compat.get("supportsReasoningEffort"):
         level_map = entry.get("thinkingLevelMap")
         level_map = level_map if isinstance(level_map, dict) else {}
@@ -1040,7 +1041,7 @@ def _collect_workspace_entries(root: Path) -> dict[str, tuple[str, Any]]:
     return entries
 
 
-def _decode_text_lines(raw: bytes) -> Optional[list[str]]:
+def _decode_text_lines(raw: bytes) -> list[str] | None:
     if b"\x00" in raw:
         return None
     try:
@@ -1168,8 +1169,8 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
         cache_write_tokens = 0
         first_prompt_tokens = 0
 
-    cost_input_usd: Optional[float] = None
-    cost_output_usd: Optional[float] = None
+    cost_input_usd: float | None = None
+    cost_output_usd: float | None = None
     if len(fields) >= 13:
         ci_raw = fields[11].strip()
         co_raw = fields[12].strip()
@@ -1194,10 +1195,10 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
     pi_version = fields[14] if len(fields) >= 15 else ""
     compactions = int(fields[15]) if len(fields) >= 16 else 0
 
-    lines_added: Optional[int] = None
-    lines_deleted: Optional[int] = None
-    files_changed: Optional[int] = None
-    tests_touched: Optional[bool] = None
+    lines_added: int | None = None
+    lines_deleted: int | None = None
+    files_changed: int | None = None
+    tests_touched: bool | None = None
     if len(fields) >= 20:
         diff_raw = [fields[16].strip(), fields[17].strip(), fields[18].strip(), fields[19].strip()]
         if all(part == "" for part in diff_raw):
@@ -1217,7 +1218,7 @@ def _parse_csv_row(fields: list[str]) -> ResultRow:
                 raise ValueError(f"Invalid tests_touched value: {diff_raw[3]}")
             tests_touched = tt_raw == "true"
 
-    correct_at_timeout: Optional[bool] = None
+    correct_at_timeout: bool | None = None
     if len(fields) >= 21:
         cat_raw = fields[20].strip().lower()
         if cat_raw == "":
@@ -1325,7 +1326,7 @@ def _read_results_with_status(
     return rows, completed_keys, had_torn_last_line
 
 
-def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
+def _format_csv_row(row: ResultRow, secret: str | None = None) -> list[str]:
     cost_in = "" if row.cost_input_usd is None else f"{row.cost_input_usd:.10f}"
     cost_out = "" if row.cost_output_usd is None else f"{row.cost_output_usd:.10f}"
     return [
@@ -1377,7 +1378,7 @@ def _atomic_write_text(
 
 
 def rewrite_clean_results(
-    results_path: Path, rows: Sequence[ResultRow], secret: Optional[str] = None
+    results_path: Path, rows: Sequence[ResultRow], secret: str | None = None
 ) -> None:
     """Rewrite results CSV cleanly and atomically after dropping a torn trailing line."""
     def _write(handle: Any) -> None:
@@ -1399,7 +1400,7 @@ def _needs_leading_newline(path: Path) -> bool:
 
 
 def append_result_row(
-    results_path: Path, row: ResultRow, secret: Optional[str] = None
+    results_path: Path, row: ResultRow, secret: str | None = None
 ) -> None:
     """Append one result row immediately with header-once and fsync durability."""
     results_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1425,16 +1426,16 @@ class EventStreamAccumulator:
 
     def __init__(self) -> None:
         self._in_assistant = False
-        self._current_usage: Optional[dict[str, Any]] = None
-        self._current_stop_reason: Optional[str] = None
-        self._current_raw_stop_reason: Optional[str] = None
-        self._current_error_message: Optional[str] = None
+        self._current_usage: dict[str, Any] | None = None
+        self._current_stop_reason: str | None = None
+        self._current_raw_stop_reason: str | None = None
+        self._current_error_message: str | None = None
         self._current_streamed_chars = 0
         self._assistant_usages: list[dict[str, Any]] = []
         self._committed_total_tokens = 0
-        self._final_stop_reason: Optional[str] = None
-        self._final_raw_stop_reason: Optional[str] = None
-        self._final_error_message: Optional[str] = None
+        self._final_stop_reason: str | None = None
+        self._final_raw_stop_reason: str | None = None
+        self._final_error_message: str | None = None
         self._saw_agent_settled = False
         self._agent_settled_aborted = False
         self._auto_retry_failed = False
@@ -1606,7 +1607,7 @@ def classify_agent_outcome(
     usage: UsageSummary,
     budget_exceeded: bool = False,
     min_compactions: int = 0,
-) -> Optional[str]:
+) -> str | None:
     """Return 'budget', 'timeout', 'error', or 'invalid'; None when ready to grade."""
     if budget_exceeded:
         return "budget"
@@ -1636,7 +1637,7 @@ def classify_grade_outcome(timed_out: bool, returncode: int) -> str:
     return "error"
 
 
-def classify_timeout_grade_outcome(timed_out: bool, returncode: int) -> Optional[bool]:
+def classify_timeout_grade_outcome(timed_out: bool, returncode: int) -> bool | None:
     """Map timeout diagnostic grading termination to True, False, or None."""
     if timed_out:
         return None
@@ -1647,7 +1648,7 @@ def classify_timeout_grade_outcome(timed_out: bool, returncode: int) -> Optional
     return None
 
 
-def classify_error_detail(usage: UsageSummary) -> Optional[str]:
+def classify_error_detail(usage: UsageSummary) -> str | None:
     """Return a readable error detail when provider signals match, else None."""
     if usage.final_stop_reason != "error":
         return None
@@ -1668,7 +1669,7 @@ def classify_error_detail(usage: UsageSummary) -> Optional[str]:
     return None
 
 
-def wilson_interval_95(passed: int, total: int) -> Optional[tuple[float, float]]:
+def wilson_interval_95(passed: int, total: int) -> tuple[float, float] | None:
     """Return the 95 % Wilson score interval in percentage points, or None if total <= 0."""
     if total <= 0:
         return None
@@ -1874,7 +1875,7 @@ def make_container_name(
     setup: str,
     task: str,
     pass_num: int,
-    unique_id: Optional[str] = None,
+    unique_id: str | None = None,
 ) -> str:
     """Create a unique, Docker-safe pi-eval-* container name."""
     safe_setup = _sanitize_name_part(setup)
@@ -1885,13 +1886,13 @@ def make_container_name(
     return f"pi-eval-{role}-{safe_setup}-{safe_task}-p{pass_num}-{uid}"
 
 
-def make_network_name(unique_id: Optional[str] = None) -> str:
+def make_network_name(unique_id: str | None = None) -> str:
     """Create a unique pi-eval-net-* Docker internal network name."""
     uid = unique_id or uuid.uuid4().hex[:8]
     return f"pi-eval-net-{uid}"
 
 
-def make_proxy_name(unique_id: Optional[str] = None) -> str:
+def make_proxy_name(unique_id: str | None = None) -> str:
     """Create a unique pi-eval-proxy-* Docker proxy container name."""
     uid = unique_id or uuid.uuid4().hex[:8]
     return f"pi-eval-proxy-{uid}"
@@ -1906,8 +1907,8 @@ def _host_user_args() -> list[str]:
 def _hardening_flags(
     pids_limit: int = DEFAULT_PIDS_LIMIT,
     *,
-    memory: Optional[str] = None,
-    cpus: Optional[str] = None,
+    memory: str | None = None,
+    cpus: str | None = None,
     read_only: bool = False,
 ) -> list[str]:
     flags = ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
@@ -1952,12 +1953,12 @@ def build_proxy_command(
     network_name: str,
     image: str,
     *,
-    upstream_url: Optional[str] = None,
+    upstream_url: str | None = None,
     mode: str = "proxy",
     base_path: str = "/v1",
-    capture_dir: Optional[Path] = None,
-    idle_timeout_sec: Optional[str] = None,
-    pin: Optional[dict[str, Any]] = None,
+    capture_dir: Path | None = None,
+    idle_timeout_sec: str | None = None,
+    pin: dict[str, Any] | None = None,
     resolve: bool = True,
 ) -> list[str]:
     """Build detached docker run argv for eval-proxy.mjs (proxy or capture mode)."""
@@ -2050,12 +2051,12 @@ def build_agent_command(
     image: str,
     model_id: str,
     prompt_text: str,
-    thinking: Optional[str] = None,
+    thinking: str | None = None,
     *,
-    network_name: Optional[str] = None,
+    network_name: str | None = None,
     pids_limit: int = DEFAULT_PIDS_LIMIT,
-    memory: Optional[str] = None,
-    cpus: Optional[str] = None,
+    memory: str | None = None,
+    cpus: str | None = None,
     resolve: bool = True,
 ) -> list[str]:
     """Build docker run argv for the hardened internal-network agent container."""
@@ -2099,8 +2100,8 @@ def build_grade_command(
     image: str,
     *,
     pids_limit: int = DEFAULT_PIDS_LIMIT,
-    memory: Optional[str] = None,
-    cpus: Optional[str] = None,
+    memory: str | None = None,
+    cpus: str | None = None,
     resolve: bool = True,
 ) -> list[str]:
     """Build docker run argv for the hardened network-isolated grading container."""
@@ -2126,7 +2127,7 @@ def build_grade_command(
     ]
 
 
-def _format_cmd_for_display(cmd: Sequence[str], prompt_text: Optional[str] = None) -> str:
+def _format_cmd_for_display(cmd: Sequence[str], prompt_text: str | None = None) -> str:
     rendered: list[str] = []
     for arg in cmd:
         if prompt_text is not None and arg == prompt_text:
@@ -2204,7 +2205,7 @@ def docker_rm_network(
 
 
 def read_container_logs(
-    container_name: str, secret: Optional[str] = None
+    container_name: str, secret: str | None = None
 ) -> str:
     """Read combined stdout/stderr logs of a container, scrubbed of secret."""
     try:
@@ -2238,7 +2239,7 @@ def is_proxy_running(proxy_name: str) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
-def parse_proxy_ready_line(logs: str) -> Optional[str]:
+def parse_proxy_ready_line(logs: str) -> str | None:
     """Extract '<ip>:<port>' from a 'READY <ip>:<port>' proxy log line."""
     match = re.search(r"(?m)^READY (\S+:\d+)\s*$", logs)
     return match.group(1) if match else None
@@ -2247,7 +2248,7 @@ def parse_proxy_ready_line(logs: str) -> Optional[str]:
 def wait_for_proxy_ready(
     proxy_name: str,
     timeout_sec: float = PROXY_READY_TIMEOUT_SEC,
-    secret: Optional[str] = None,
+    secret: str | None = None,
 ) -> str:
     """Wait until the proxy prints READY <ip>:<port> before bridge is connected."""
     deadline = time.monotonic() + timeout_sec
@@ -2272,7 +2273,7 @@ def wait_for_proxy_ready(
 def check_proxy_dns(
     proxy_name: str,
     hostname: str,
-    secret: Optional[str] = None,
+    secret: str | None = None,
 ) -> None:
     """Verify the proxy container can resolve hostname after connecting to bridge."""
     if is_ip_address(hostname):
@@ -2307,7 +2308,7 @@ def check_proxy_dns(
         )
 
 
-def _append_proxy_log(logs_dir: Optional[Path], content: str) -> None:
+def _append_proxy_log(logs_dir: Path | None, content: str) -> None:
     if logs_dir is None or not content:
         return
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -2327,15 +2328,15 @@ class ProxySession:
         image: str,
         tracker: ActiveContainerTracker,
         mode: str = "proxy",
-        upstream: Optional[UpstreamUrl] = None,
-        api_key: Optional[str] = None,
+        upstream: UpstreamUrl | None = None,
+        api_key: str | None = None,
         base_path: str = "/v1",
-        capture_dir: Optional[Path] = None,
-        idle_timeout_sec: Optional[str] = None,
-        logs_dir: Optional[Path] = None,
-        network_name: Optional[str] = None,
-        proxy_name: Optional[str] = None,
-        pin: Optional[dict[str, Any]] = None,
+        capture_dir: Path | None = None,
+        idle_timeout_sec: str | None = None,
+        logs_dir: Path | None = None,
+        network_name: str | None = None,
+        proxy_name: str | None = None,
+        pin: dict[str, Any] | None = None,
     ) -> None:
         self.image = image
         self.tracker = tracker
@@ -2349,7 +2350,7 @@ class ProxySession:
         self.pin = pin
         self.network_name = network_name or make_network_name()
         self.proxy_name = proxy_name or make_proxy_name()
-        self.ready_addr: Optional[str] = None
+        self.ready_addr: str | None = None
         self._active = False
 
     def _start_proxy_container(self) -> None:
@@ -2460,8 +2461,8 @@ def _run_docker_captured(
     cmd: list[str],
     container_name: str,
     timeout: int,
-    tracker: Optional[ActiveContainerTracker] = None,
-    env: Optional[Mapping[str, str]] = None,
+    tracker: ActiveContainerTracker | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a short docker container and capture its output.
 
@@ -2524,7 +2525,7 @@ def _run_docker_captured(
 
 def capture_pi_version(
     image: str,
-    tracker: Optional[ActiveContainerTracker] = None,
+    tracker: ActiveContainerTracker | None = None,
 ) -> str:
     """Capture 'pi --version' inside the image; return '' if the call fails."""
     cname = f"pi-eval-ver-{uuid.uuid4().hex[:8]}"
@@ -2549,9 +2550,9 @@ def run_preflight(
     image: str,
     base_url: str,
     model_id: str,
-    template_path: Optional[Path],
+    template_path: Path | None,
     api_key: str,
-    tracker: Optional[ActiveContainerTracker] = None,
+    tracker: ActiveContainerTracker | None = None,
     pids_limit: int = DEFAULT_PIDS_LIMIT,
 ) -> str:
     """Verify Docker daemon, image, absence of running eval containers, and model.
@@ -2647,27 +2648,27 @@ class ActiveContainerTracker:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.container_name: Optional[str] = None
-        self.process: Optional[subprocess.Popen[Any]] = None
-        self.proxy_name: Optional[str] = None
-        self.network_name: Optional[str] = None
+        self.container_name: str | None = None
+        self.process: subprocess.Popen[Any] | None = None
+        self.proxy_name: str | None = None
+        self.network_name: str | None = None
 
     def set(
-        self, container_name: Optional[str], process: Optional[subprocess.Popen[Any]]
+        self, container_name: str | None, process: subprocess.Popen[Any] | None
     ) -> None:
         with self._lock:
             self.container_name = container_name
             self.process = process
 
-    def set_proxy(self, proxy_name: Optional[str]) -> None:
+    def set_proxy(self, proxy_name: str | None) -> None:
         with self._lock:
             self.proxy_name = proxy_name
 
-    def set_network(self, network_name: Optional[str]) -> None:
+    def set_network(self, network_name: str | None) -> None:
         with self._lock:
             self.network_name = network_name
 
-    def take_proxy_and_network(self) -> tuple[Optional[str], Optional[str]]:
+    def take_proxy_and_network(self) -> tuple[str | None, str | None]:
         with self._lock:
             proxy_name = self.proxy_name
             network_name = self.network_name
@@ -2700,10 +2701,10 @@ class ActiveContainerTracker:
 def _stream_pipe_to_file(
     pipe: Any,
     log_path: Path,
-    secret: Optional[str],
-    collected_lines: Optional[list[str]] = None,
-    on_line: Optional[Any] = None,
-    header: Optional[str] = None,
+    secret: str | None,
+    collected_lines: list[str] | None = None,
+    on_line: Any | None = None,
+    header: str | None = None,
 ) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8", newline="\n") as log_file:
@@ -2745,19 +2746,19 @@ def _run_container_streaming(
     container_name: str,
     stdout_log: Path,
     stderr_log: Path,
-    timeout_sec: Optional[int],
-    secret: Optional[str],
+    timeout_sec: int | None,
+    secret: str | None,
     tracker: ActiveContainerTracker,
     collect_stdout: bool = False,
     max_tokens: int = 0,
-    budget_exceeded: Optional[threading.Event] = None,
-    env: Optional[Mapping[str, str]] = None,
-    stderr_header: Optional[str] = None,
+    budget_exceeded: threading.Event | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr_header: str | None = None,
 ) -> tuple[int, bool, float, list[str]]:
     """Run a container, stream stdout/stderr line by line, and enforce timeout/budget."""
     collected: list[str] = []
     budget_callback = None
-    budget_event: Optional[threading.Event] = None
+    budget_event: threading.Event | None = None
     if max_tokens > 0:
         accumulator = EventStreamAccumulator()
         triggered = False
@@ -2843,10 +2844,10 @@ class _GradeRunResult:
     staged: bool
     returncode: int
     timed_out: bool
-    staging_error: Optional[Exception] = None
+    staging_error: Exception | None = None
 
 
-def _append_log_note(log_path: Path, text: str, secret: Optional[str]) -> None:
+def _append_log_note(log_path: Path, text: str, secret: str | None) -> None:
     """Append a scrubbed runner note on its own line to a log file."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     prefix = "\n" if _needs_leading_newline(log_path) else ""
@@ -2867,7 +2868,7 @@ def _run_setup_hook_if_present(
     hook_timeout_sec: int,
     secret: str,
     tracker: ActiveContainerTracker,
-) -> Optional[tuple[int, bool, float]]:
+) -> tuple[int, bool, float] | None:
     """Run hooks/setup.sh if present; return (rc, timed_out, duration) or None."""
     if not (setup_dir / "hooks" / "setup.sh").is_file():
         return None
@@ -2905,8 +2906,8 @@ def _stage_and_run_grade(
     api_key: str,
     tracker: ActiveContainerTracker,
     pids_limit: int,
-    memory: Optional[str],
-    cpus: Optional[str],
+    memory: str | None,
+    cpus: str | None,
 ) -> _GradeRunResult:
     """Stage workspace and hidden tests (preserving symlinks) and run grading."""
     try:
@@ -2957,22 +2958,22 @@ def execute_single_run(
     image: str,
     base_url: str,
     model_id: str,
-    thinking: Optional[str],
+    thinking: str | None,
     timeout_sec: int,
     grade_timeout_sec: int,
-    template_path: Optional[Path],
+    template_path: Path | None,
     keep_workdirs: bool,
     api_key: str,
     tracker: ActiveContainerTracker,
-    pricing: Optional[PricingConfig] = None,
+    pricing: PricingConfig | None = None,
     pi_version: str = "",
     max_tokens: int = 0,
-    network_name: Optional[str] = None,
+    network_name: str | None = None,
     pids_limit: int = DEFAULT_PIDS_LIMIT,
-    memory: Optional[str] = None,
-    cpus: Optional[str] = None,
+    memory: str | None = None,
+    cpus: str | None = None,
     hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
-    thinking_mode: Optional[str] = None,
+    thinking_mode: str | None = None,
 ) -> ResultRow:
     """Execute hook (if present), agent container, and grading container for one run."""
     setup_dir = setups_dir / spec.setup
@@ -3142,7 +3143,7 @@ def execute_single_run(
                 cpus=cpus,
             )
             if not grade_res.staged:
-                correct_at_timeout: Optional[bool] = None
+                correct_at_timeout: bool | None = None
                 _append_log_note(
                     grade_log,
                     f"[eval_runner] Failed to stage grading directory for timeout diagnostic: {grade_res.staging_error}",
@@ -3331,16 +3332,16 @@ def run_dry_run(
     image: str,
     base_url: str,
     model_id: str,
-    thinking: Optional[str],
+    thinking: str | None,
     timeout_sec: int,
     grade_timeout_sec: int,
-    template_path: Optional[Path],
-    api_key: Optional[str],
+    template_path: Path | None,
+    api_key: str | None,
     pids_limit: int = DEFAULT_PIDS_LIMIT,
-    memory: Optional[str] = None,
-    cpus: Optional[str] = None,
+    memory: str | None = None,
+    cpus: str | None = None,
     hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
-    thinking_mode: Optional[str] = None,
+    thinking_mode: str | None = None,
 ) -> None:
     """Validate configuration and print the execution plan without running Docker."""
     upstream = parse_upstream_url(base_url)
@@ -3450,8 +3451,8 @@ class SetupReportEntry:
     skills_source: str
     packages: tuple[str, ...]
     system_prompt_text: str
-    thinking: Optional[dict[str, Any]] = None
-    reasoning_effort: Optional[str] = None
+    thinking: dict[str, Any] | None = None
+    reasoning_effort: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize entry for --report-json (never includes headers or credentials)."""
@@ -3519,7 +3520,7 @@ def build_report_probe_command(
     ]
 
 
-def _check_docker_and_image(image: str, secret: Optional[str] = None) -> None:
+def _check_docker_and_image(image: str, secret: str | None = None) -> None:
     try:
         info_proc = subprocess.run(
             [_docker_bin(), "info"],
@@ -3576,7 +3577,7 @@ def _extract_system_prompt_text(payload: dict[str, Any]) -> str:
 
 
 def count_skills_from_prompt_or_dir(
-    system_prompt_text: str, agent_dir: Optional[Path]
+    system_prompt_text: str, agent_dir: Path | None
 ) -> tuple[int, str]:
     """Count offered skills from <available_skills> or fall back to skills/*/SKILL.md."""
     block_match = re.search(
@@ -3610,7 +3611,7 @@ def _read_setup_packages(agent_dir: Path, setup_dir: Path) -> tuple[str, ...]:
 def parse_captured_request(
     setup: str,
     payload: dict[str, Any],
-    agent_dir: Optional[Path] = None,
+    agent_dir: Path | None = None,
     packages: Sequence[str] = (),
 ) -> SetupReportEntry:
     """Parse system prompt, tool schemas, and skills count from a captured request."""
@@ -3695,13 +3696,13 @@ def run_setup_report(
     setups_dir: Path,
     image: str,
     model_id: str,
-    template_path: Optional[Path],
+    template_path: Path | None,
     tracker: ActiveContainerTracker,
     timeout_sec: int = DEFAULT_REPORT_TIMEOUT,
     base_path: str = "/v1",
     pids_limit: int = DEFAULT_PIDS_LIMIT,
     hook_timeout_sec: int = DEFAULT_HOOK_TIMEOUT,
-    thinking_mode: Optional[str] = None,
+    thinking_mode: str | None = None,
 ) -> list[SetupReportEntry]:
     """Probe each setup via an internal-network capture proxy without model calls."""
     for setup in setups:
@@ -3728,7 +3729,7 @@ def run_setup_report(
         temp_root = Path(
             tempfile.mkdtemp(prefix=f"pi_eval_report_{_sanitize_name_part(setup)}_")
         )
-        session: Optional[ProxySession] = None
+        session: ProxySession | None = None
         try:
             workspace_dir = temp_root / "workspace"
             agent_dir = temp_root / "pi-agent"
@@ -3993,7 +3994,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     parser = build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -4138,7 +4139,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         tracker = ActiveContainerTracker()
         had_error = False
-        proxy_session: Optional[ProxySession] = None
+        proxy_session: ProxySession | None = None
         with _sigterm_as_interrupt():
             try:
                 pi_version = run_preflight(
