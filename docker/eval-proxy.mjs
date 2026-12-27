@@ -176,12 +176,15 @@ function filterHeaders(headers, stripSet) {
   return out;
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
+const UNSAFE_LOG_TOKEN_RE = /[^A-Za-z0-9._\[\]-]/g;
+
+function redactSecret(text) {
+  return API_KEY ? text.split(API_KEY).join("[REDACTED]") : text;
+}
+
 function sanitizeLogPath(raw) {
-  let clean = String(raw || "/").replace(/[\x00-\x1f\x7f]/g, "?");
-  if (API_KEY) {
-    clean = clean.split(API_KEY).join("[REDACTED]");
-  }
-  return clean.slice(0, MAX_LOG_PATH_LEN);
+  return redactSecret(String(raw || "/")).replace(CONTROL_CHARS_RE, "?").slice(0, MAX_LOG_PATH_LEN);
 }
 
 function sanitizeLogMethod(method) {
@@ -200,16 +203,14 @@ function sanitizeLogSetup(headers) {
   // The header is client-controlled: redact the raw value first, so a cut can never
   // split the key, then drop every character that is not safe in a log line (the
   // brackets of the redaction marker stay).
-  let text = String(one || "");
-  if (API_KEY) {
-    text = text.split(API_KEY).join("[REDACTED]");
-  }
-  const clean = text.replace(/[^A-Za-z0-9._\[\]-]/g, "?").slice(0, MAX_LOG_SETUP_LEN);
+  const clean = redactSecret(String(one || ""))
+    .replace(UNSAFE_LOG_TOKEN_RE, "?")
+    .slice(0, MAX_LOG_SETUP_LEN);
   return clean || "-";
 }
 
 function sanitizeLogKey(key) {
-  return String(key).replace(/[^A-Za-z0-9._\[\]-]/g, "?").slice(0, MAX_LOG_VALUE_LEN);
+  return String(key).replace(UNSAFE_LOG_TOKEN_RE, "?").slice(0, MAX_LOG_VALUE_LEN);
 }
 
 function logRejected(setup, method, reqPath, reason) {
@@ -235,11 +236,7 @@ function formatLogValue(value) {
   } catch {
     text = "[unserializable]";
   }
-  text = text.replace(/[\x00-\x1f\x7f]/g, "?");
-  if (API_KEY) {
-    text = text.split(API_KEY).join("[REDACTED]");
-  }
-  return text.slice(0, MAX_LOG_VALUE_LEN);
+  return redactSecret(text).replace(CONTROL_CHARS_RE, "?").slice(0, MAX_LOG_VALUE_LEN);
 }
 
 function logRewrite(setup, rewrite) {
