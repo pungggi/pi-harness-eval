@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 from dataclasses import dataclass
 import difflib
@@ -3978,6 +3979,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     base_url = os.environ.get("EVAL_BASE_URL", "").strip() or DEFAULT_BASE_URL
     model_id = os.environ.get("EVAL_MODEL", "").strip() or DEFAULT_MODEL
 
+    @contextlib.contextmanager
+    def _sigterm_as_interrupt() -> Any:
+        prev_sigterm = None
+        if hasattr(signal, "SIGTERM"):
+            def _handle(_signum: int, _frame: Any) -> None:
+                raise KeyboardInterrupt()
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle)
+        try:
+            yield
+        finally:
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
     try:
         if args.passes < 1:
             raise ConfigError("--passes must be at least 1")
@@ -4006,34 +4021,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     args.models_template, upstream.proxy_base_url, model_id, args.thinking_mode
                 )
             tracker = ActiveContainerTracker()
-            prev_sigterm = None
-            if hasattr(signal, "SIGTERM"):
-                def _sigterm_report(_signum: int, _frame: Any) -> None:
-                    raise KeyboardInterrupt()
-                prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_report)
-            try:
-                entries = run_setup_report(
-                    setups=setups,
-                    setups_dir=args.setups_dir,
-                    image=args.image,
-                    model_id=model_id,
-                    template_path=args.models_template,
-                    tracker=tracker,
-                    base_path=upstream.base_path,
-                    pids_limit=pids_limit,
-                    hook_timeout_sec=hook_timeout,
-                    thinking_mode=args.thinking_mode,
-                )
-            except KeyboardInterrupt:
-                tracker.cleanup()
-                print("\nInterrupted; cleaned up active container.", file=sys.stderr)
-                return 130
-            except BaseException:
-                tracker.cleanup()
-                raise
-            finally:
-                if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
-                    signal.signal(signal.SIGTERM, prev_sigterm)
+            with _sigterm_as_interrupt():
+                try:
+                    entries = run_setup_report(
+                        setups=setups,
+                        setups_dir=args.setups_dir,
+                        image=args.image,
+                        model_id=model_id,
+                        template_path=args.models_template,
+                        tracker=tracker,
+                        base_path=upstream.base_path,
+                        pids_limit=pids_limit,
+                        hook_timeout_sec=hook_timeout,
+                        thinking_mode=args.thinking_mode,
+                    )
+                except KeyboardInterrupt:
+                    tracker.cleanup()
+                    print("\nInterrupted; cleaned up active container.", file=sys.stderr)
+                    return 130
+                except BaseException:
+                    tracker.cleanup()
+                    raise
             if args.report_json is not None:
                 write_setup_report_json(args.report_json, entries)
             print(format_setup_report_table(entries))
@@ -4106,111 +4114,104 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         tracker = ActiveContainerTracker()
-        prev_sigterm = None
-        if hasattr(signal, "SIGTERM"):
-            def _sigterm_handler(_signum: int, _frame: Any) -> None:
-                raise KeyboardInterrupt()
-            prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
-
         had_error = False
         proxy_session: Optional[ProxySession] = None
-        try:
-            pi_version = run_preflight(
-                image=args.image,
-                base_url=upstream.raw,
-                model_id=model_id,
-                template_path=args.models_template,
-                api_key=api_key,
-                tracker=tracker,
-                pids_limit=pids_limit,
-            )
-
-            request_pin = build_request_pin(
-                generate_models_json(
-                    base_url=upstream.proxy_base_url,
-                    model_id=model_id,
-                    template_path=args.models_template,
-                    thinking_mode=args.thinking_mode,
-                ),
-                model_id,
-                thinking=args.thinking,
-            )
-            print(f"[eval_runner] request pin: {json.dumps(request_pin, sort_keys=True)}", flush=True)
-
-            proxy_session = ProxySession(
-                image=args.image,
-                tracker=tracker,
-                mode="proxy",
-                upstream=upstream,
-                api_key=api_key,
-                idle_timeout_sec=idle_timeout_sec,
-                logs_dir=DEFAULT_LOGS_DIR,
-                pin=request_pin,
-            )
-            proxy_session.start()
-
-            if had_torn_last_line:
-                rewrite_clean_results(args.results, existing_rows, secret=api_key)
-
-            thinking_mode_label = args.thinking_mode or "default"
-            for spec in pending:
-                proxy_session.ensure_alive()
-                print(
-                    f"Running {spec.setup} / {spec.task} / pass {spec.pass_num} "
-                    f"(thinking_mode={thinking_mode_label})...",
-                    flush=True,
-                )
-                row = execute_single_run(
-                    spec,
-                    setups_dir=args.setups_dir,
-                    tasks_dir=args.tasks_dir,
-                    logs_dir=DEFAULT_LOGS_DIR,
+        with _sigterm_as_interrupt():
+            try:
+                pi_version = run_preflight(
                     image=args.image,
                     base_url=upstream.raw,
                     model_id=model_id,
-                    thinking=args.thinking,
-                    timeout_sec=args.timeout,
-                    grade_timeout_sec=args.grade_timeout,
                     template_path=args.models_template,
-                    keep_workdirs=args.keep_workdirs,
                     api_key=api_key,
                     tracker=tracker,
-                    pricing=pricing,
-                    pi_version=pi_version,
-                    max_tokens=args.max_tokens,
-                    network_name=proxy_session.network_name,
                     pids_limit=pids_limit,
-                    memory=memory_limit,
-                    cpus=cpus_limit,
-                    hook_timeout_sec=hook_timeout,
-                    thinking_mode=args.thinking_mode,
                 )
-                append_result_row(args.results, row, secret=api_key)
-                existing_rows.append(row)
-                if row.status == "error":
-                    had_error = True
-                status_label = (
-                    f"{row.status}: {row.error_detail}" if row.error_detail else row.status
+
+                request_pin = build_request_pin(
+                    generate_models_json(
+                        base_url=upstream.proxy_base_url,
+                        model_id=model_id,
+                        template_path=args.models_template,
+                        thinking_mode=args.thinking_mode,
+                    ),
+                    model_id,
+                    thinking=args.thinking,
                 )
-                print(
-                    f"  -> {status_label} ({row.duration_sec:.1f}s, "
-                    f"in={row.input_tokens}, out={row.output_tokens})",
-                    flush=True,
+                print(f"[eval_runner] request pin: {json.dumps(request_pin, sort_keys=True)}", flush=True)
+
+                proxy_session = ProxySession(
+                    image=args.image,
+                    tracker=tracker,
+                    mode="proxy",
+                    upstream=upstream,
+                    api_key=api_key,
+                    idle_timeout_sec=idle_timeout_sec,
+                    logs_dir=DEFAULT_LOGS_DIR,
+                    pin=request_pin,
                 )
-        except KeyboardInterrupt:
-            tracker.cleanup()
-            print("\nInterrupted; cleaned up active container.", file=sys.stderr)
-            return 130
-        except BaseException:
-            if proxy_session is not None:
-                proxy_session.stop(save_logs=True)
-            tracker.cleanup()
-            raise
-        finally:
-            if proxy_session is not None:
-                proxy_session.stop(save_logs=True)
-            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
-                signal.signal(signal.SIGTERM, prev_sigterm)
+                proxy_session.start()
+
+                if had_torn_last_line:
+                    rewrite_clean_results(args.results, existing_rows, secret=api_key)
+
+                thinking_mode_label = args.thinking_mode or "default"
+                for spec in pending:
+                    proxy_session.ensure_alive()
+                    print(
+                        f"Running {spec.setup} / {spec.task} / pass {spec.pass_num} "
+                        f"(thinking_mode={thinking_mode_label})...",
+                        flush=True,
+                    )
+                    row = execute_single_run(
+                        spec,
+                        setups_dir=args.setups_dir,
+                        tasks_dir=args.tasks_dir,
+                        logs_dir=DEFAULT_LOGS_DIR,
+                        image=args.image,
+                        base_url=upstream.raw,
+                        model_id=model_id,
+                        thinking=args.thinking,
+                        timeout_sec=args.timeout,
+                        grade_timeout_sec=args.grade_timeout,
+                        template_path=args.models_template,
+                        keep_workdirs=args.keep_workdirs,
+                        api_key=api_key,
+                        tracker=tracker,
+                        pricing=pricing,
+                        pi_version=pi_version,
+                        max_tokens=args.max_tokens,
+                        network_name=proxy_session.network_name,
+                        pids_limit=pids_limit,
+                        memory=memory_limit,
+                        cpus=cpus_limit,
+                        hook_timeout_sec=hook_timeout,
+                        thinking_mode=args.thinking_mode,
+                    )
+                    append_result_row(args.results, row, secret=api_key)
+                    existing_rows.append(row)
+                    if row.status == "error":
+                        had_error = True
+                    status_label = (
+                        f"{row.status}: {row.error_detail}" if row.error_detail else row.status
+                    )
+                    print(
+                        f"  -> {status_label} ({row.duration_sec:.1f}s, "
+                        f"in={row.input_tokens}, out={row.output_tokens})",
+                        flush=True,
+                    )
+            except KeyboardInterrupt:
+                tracker.cleanup()
+                print("\nInterrupted; cleaned up active container.", file=sys.stderr)
+                return 130
+            except BaseException:
+                if proxy_session is not None:
+                    proxy_session.stop(save_logs=True)
+                tracker.cleanup()
+                raise
+            finally:
+                if proxy_session is not None:
+                    proxy_session.stop(save_logs=True)
 
         print()
         print(format_summary(existing_rows))
