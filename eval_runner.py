@@ -2718,7 +2718,10 @@ def _kill_and_wait_container(container_name: str, proc: subprocess.Popen[Any]) -
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _run_container_streaming(
@@ -3795,15 +3798,7 @@ def run_setup_report(
                             break
                         time.sleep(STREAM_POLL_INTERVAL_SEC)
                 finally:
-                    docker_kill_container(cname)
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            pass
+                    _kill_and_wait_container(cname, proc)
                     tracker.set(None, None)
 
             if not captured:
