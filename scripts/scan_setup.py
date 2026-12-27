@@ -1072,7 +1072,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="allow_list",
         type=Path,
         default=None,
-        help="Optional JSON allow-list file keyed by setup name.",
+        help="Optional JSON allow-list file keyed by setup name (--allowlist is a legacy alias).",
     )
     parser.add_argument(
         "--json",
