@@ -2855,6 +2855,43 @@ def _append_log_note(log_path: Path, text: str, secret: Optional[str]) -> None:
         handle.write(f"{prefix}{cleaned}\n")
 
 
+def _run_setup_hook_if_present(
+    *,
+    setup_dir: Path,
+    agent_dir: Path,
+    image: str,
+    hook_name: str,
+    hook_out_log: Path,
+    hook_err_log: Path,
+    pids_limit: int,
+    hook_timeout_sec: int,
+    secret: str,
+    tracker: ActiveContainerTracker,
+) -> Optional[tuple[int, bool, float]]:
+    """Run hooks/setup.sh if present; return (rc, timed_out, duration) or None."""
+    if not (setup_dir / "hooks" / "setup.sh").is_file():
+        return None
+    hook_cmd = build_hook_command(
+        hook_name,
+        setup_dir,
+        agent_dir,
+        image,
+        pids_limit=pids_limit,
+    )
+    effective_hook_timeout = hook_timeout_sec if hook_timeout_sec > 0 else None
+    hook_rc, hook_timed_out, hook_dur, _ = _run_container_streaming(
+        hook_cmd,
+        hook_name,
+        hook_out_log,
+        hook_err_log,
+        timeout_sec=effective_hook_timeout,
+        secret=secret,
+        tracker=tracker,
+        collect_stdout=False,
+    )
+    return hook_rc, hook_timed_out, hook_dur
+
+
 def _stage_and_run_grade(
     *,
     spec: RunSpec,
@@ -2978,29 +3015,22 @@ def execute_single_run(
             json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
         )
 
-        hook_script = setup_dir / "hooks" / "setup.sh"
-        if hook_script.is_file():
-            hook_name = make_container_name("hook", spec.setup, spec.task, spec.pass_num)
-            hook_cmd = build_hook_command(
-                hook_name,
-                setup_dir,
-                agent_dir,
-                image,
-                pids_limit=pids_limit,
-            )
-            hook_out_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.log"
-            hook_err_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.stderr.log"
-            effective_hook_timeout = hook_timeout_sec if hook_timeout_sec > 0 else None
-            hook_rc, hook_timed_out, hook_dur, _ = _run_container_streaming(
-                hook_cmd,
-                hook_name,
-                hook_out_log,
-                hook_err_log,
-                timeout_sec=effective_hook_timeout,
-                secret=api_key,
-                tracker=tracker,
-                collect_stdout=False,
-            )
+        hook_out_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.log"
+        hook_err_log = setup_logs_dir / f"{spec.task}_pass{spec.pass_num}.hook.stderr.log"
+        hook_result = _run_setup_hook_if_present(
+            setup_dir=setup_dir,
+            agent_dir=agent_dir,
+            image=image,
+            hook_name=make_container_name("hook", spec.setup, spec.task, spec.pass_num),
+            hook_out_log=hook_out_log,
+            hook_err_log=hook_err_log,
+            pids_limit=pids_limit,
+            hook_timeout_sec=hook_timeout_sec,
+            secret=api_key,
+            tracker=tracker,
+        )
+        if hook_result is not None:
+            hook_rc, hook_timed_out, hook_dur = hook_result
             if hook_timed_out or hook_rc != 0:
                 stdout_log.write_text("", encoding="utf-8")
                 if hook_timed_out:
@@ -3710,29 +3740,22 @@ def run_setup_report(
                 json.dumps(models_doc, indent=2) + "\n", encoding="utf-8"
             )
 
-            hook_script = setup_dir / "hooks" / "setup.sh"
-            if hook_script.is_file():
-                hook_name = make_container_name("report-hook", setup, "probe", 1)
-                hook_cmd = build_hook_command(
-                    hook_name,
-                    setup_dir,
-                    agent_dir,
-                    image,
-                    pids_limit=pids_limit,
-                )
-                hook_out = temp_root / "hook.log"
-                hook_err = temp_root / "hook.stderr.log"
-                effective_hook_timeout = hook_timeout_sec if hook_timeout_sec > 0 else None
-                hook_rc, hook_timed_out, _, _ = _run_container_streaming(
-                    hook_cmd,
-                    hook_name,
-                    hook_out,
-                    hook_err,
-                    timeout_sec=effective_hook_timeout,
-                    secret=dummy_key,
-                    tracker=tracker,
-                    collect_stdout=False,
-                )
+            hook_out = temp_root / "hook.log"
+            hook_err = temp_root / "hook.stderr.log"
+            hook_result = _run_setup_hook_if_present(
+                setup_dir=setup_dir,
+                agent_dir=agent_dir,
+                image=image,
+                hook_name=make_container_name("report-hook", setup, "probe", 1),
+                hook_out_log=hook_out,
+                hook_err_log=hook_err,
+                pids_limit=pids_limit,
+                hook_timeout_sec=hook_timeout_sec,
+                secret=dummy_key,
+                tracker=tracker,
+            )
+            if hook_result is not None:
+                hook_rc, hook_timed_out, _ = hook_result
                 if hook_timed_out or hook_rc != 0:
                     detail = ""
                     if hook_err.is_file():
