@@ -1353,29 +1353,39 @@ def _format_csv_row(row: ResultRow, secret: Optional[str] = None) -> list[str]:
     ]
 
 
-def rewrite_clean_results(
-    results_path: Path, rows: Sequence[ResultRow], secret: Optional[str] = None
+def _atomic_write_text(
+    target_path: Path, write_fn: Any, *, newline: str = "\n"
 ) -> None:
-    """Rewrite results CSV cleanly and atomically after dropping a torn trailing line."""
-    results_path.parent.mkdir(parents=True, exist_ok=True)
+    """Write text atomically to target_path using a temp file and fsync."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
-        dir=str(results_path.parent),
-        prefix=f".{results_path.name}.",
+        dir=str(target_path.parent),
+        prefix=f".{target_path.name}.",
         suffix=".tmp",
     )
     temp_path = Path(temp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle, lineterminator="\n")
-            writer.writerow(CSV_COLUMNS)
-            for row in rows:
-                writer.writerow(_format_csv_row(row, secret))
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
+            write_fn(handle)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, results_path)
+        os.replace(temp_path, target_path)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
+
+
+def rewrite_clean_results(
+    results_path: Path, rows: Sequence[ResultRow], secret: Optional[str] = None
+) -> None:
+    """Rewrite results CSV cleanly and atomically after dropping a torn trailing line."""
+    def _write(handle: Any) -> None:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(CSV_COLUMNS)
+        for row in rows:
+            writer.writerow(_format_csv_row(row, secret))
+
+    _atomic_write_text(results_path, _write, newline="")
 
 
 def append_result_row(
@@ -3639,24 +3649,13 @@ def write_setup_report_json(
     report_path: Path, entries: Sequence[SetupReportEntry]
 ) -> None:
     """Atomically write static setup report JSON without headers or credentials."""
-    report_path.parent.mkdir(parents=True, exist_ok=True)
     doc = {"setups": [entry.to_dict() for entry in entries]}
-    fd, temp_name = tempfile.mkstemp(
-        dir=str(report_path.parent),
-        prefix=f".{report_path.name}.",
-        suffix=".tmp",
-    )
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(doc, handle, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, report_path)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
+
+    def _write(handle: Any) -> None:
+        json.dump(doc, handle, indent=2)
+        handle.write("\n")
+
+    _atomic_write_text(report_path, _write, newline="\n")
 
 
 def run_setup_report(
