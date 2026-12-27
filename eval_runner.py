@@ -1388,6 +1388,15 @@ def rewrite_clean_results(
     _atomic_write_text(results_path, _write, newline="")
 
 
+def _needs_leading_newline(path: Path) -> bool:
+    """Return True if an existing non-empty file does not end with a newline."""
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    with path.open("rb") as rf:
+        rf.seek(-1, os.SEEK_END)
+        return rf.read(1) != b"\n"
+
+
 def append_result_row(
     results_path: Path, row: ResultRow, secret: Optional[str] = None
 ) -> None:
@@ -1395,15 +1404,11 @@ def append_result_row(
     results_path.parent.mkdir(parents=True, exist_ok=True)
     needs_header = not results_path.exists() or results_path.stat().st_size == 0
 
-    if not needs_header:
-        with results_path.open("rb") as rf:
-            rf.seek(-1, os.SEEK_END)
-            last_byte = rf.read(1)
-        if last_byte != b"\n":
-            with results_path.open("ab") as af:
-                af.write(b"\n")
-                af.flush()
-                os.fsync(af.fileno())
+    if not needs_header and _needs_leading_newline(results_path):
+        with results_path.open("ab") as af:
+            af.write(b"\n")
+            af.flush()
+            os.fsync(af.fileno())
 
     with results_path.open("a", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
@@ -2843,12 +2848,7 @@ class _GradeRunResult:
 def _append_log_note(log_path: Path, text: str, secret: Optional[str]) -> None:
     """Append a scrubbed runner note on its own line to a log file."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    prefix = ""
-    if log_path.exists() and log_path.stat().st_size > 0:
-        with log_path.open("rb") as rf:
-            rf.seek(-1, os.SEEK_END)
-            if rf.read(1) != b"\n":
-                prefix = "\n"
+    prefix = "\n" if _needs_leading_newline(log_path) else ""
     cleaned = scrub_secret(text, secret)
     with log_path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(f"{prefix}{cleaned}\n")
