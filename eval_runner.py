@@ -910,14 +910,6 @@ def generate_models_json(
 
 # pi's startup thinking level when the runner passes no --thinking.
 DEFAULT_THINKING_LEVEL = "medium"
-PINNED_REQUEST_FIELDS = (
-    "model",
-    "reasoning_effort",
-    "thinking",
-    "temperature",
-    "top_p",
-    "max_tokens",
-)
 # The two names pi knows for the output limit of a chat completion.
 ALLOWED_MAX_TOKENS_FIELDS = ("max_tokens", "max_completion_tokens")
 
