@@ -325,15 +325,7 @@ function pinCompletionBody(body, pin) {
   return rewrites;
 }
 
-// Read the whole request, pin it when it is a chat completion, then continue.
-function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done) {
-  const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
-  if (encoding && encoding !== "identity") {
-    req.resume();
-    sendJson(res, 415, { error: "compressed request bodies are not supported" }, method, normalizedPath, startMs, logOnce);
-    return;
-  }
-  const setup = sanitizeLogSetup(req.headers);
+function readLimitedBody(req, res, maxBytes, method, normalizedPath, startMs, logOnce, onBody) {
   const chunks = [];
   let totalBytes = 0;
   let finished = false;
@@ -357,7 +349,7 @@ function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done
       return;
     }
     totalBytes += chunk.length;
-    if (totalBytes > MAX_PIN_BYTES) {
+    if (totalBytes > maxBytes) {
       fail(413, "request body too large");
       return;
     }
@@ -379,7 +371,20 @@ function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done
       return;
     }
     finished = true;
-    const body = Buffer.concat(chunks);
+    onBody(Buffer.concat(chunks));
+  });
+}
+
+// Read the whole request, pin it when it is a chat completion, then continue.
+function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done) {
+  const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") {
+    req.resume();
+    sendJson(res, 415, { error: "compressed request bodies are not supported" }, method, normalizedPath, startMs, logOnce);
+    return;
+  }
+  const setup = sanitizeLogSetup(req.headers);
+  readLimitedBody(req, res, MAX_PIN_BYTES, method, normalizedPath, startMs, logOnce, (body) => {
     // Fail closed: only a JSON object with a messages array is a completion request.
     // Anything else is refused and never reaches the upstream.
     let parsed;
@@ -501,61 +506,10 @@ function writeCaptureAtomically(parsed) {
 }
 
 function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPath, startMs, logOnce) {
-  const chunks = [];
-  let totalBytes = 0;
-  let finished = false;
-
-  const respondTooLarge = () => {
-    if (finished) {
-      return;
-    }
-    finished = true;
-    chunks.length = 0;
-    req.pause();
-    sendJson(
-      res,
-      413,
-      { error: "request body too large" },
-      method,
-      normalizedPath,
-      startMs,
-      logOnce,
-      () => {
-        if (!req.destroyed) {
-          req.destroy();
-        }
-      },
-    );
-  };
-
-  req.on("data", (chunk) => {
-    if (finished) {
-      return;
-    }
-    totalBytes += chunk.length;
-    if (totalBytes > MAX_CAPTURE_BYTES) {
-      respondTooLarge();
-      return;
-    }
-    chunks.push(chunk);
-  });
-  req.on("error", () => {
-    if (!finished && !res.writableEnded) {
-      res.destroy();
-    }
-    logOnce(400, 0);
-  });
-  res.on("error", () => {
-    req.destroy();
-  });
-  req.on("end", () => {
-    if (finished) {
-      return;
-    }
-    finished = true;
+  readLimitedBody(req, res, MAX_CAPTURE_BYTES, method, normalizedPath, startMs, logOnce, (body) => {
     if (routeKey === `POST ${basePath}/chat/completions`) {
       try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        const parsed = JSON.parse(body.toString("utf-8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           writeCaptureAtomically(parsed);
         }
