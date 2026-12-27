@@ -55,8 +55,8 @@ DEFAULT_LOGS_DIR = Path("logs")
 TASK_AGENT_SETTINGS_FILENAME = "agent-settings.json"
 TASK_REQUIREMENTS_FILENAME = "requirements.json"
 KNOWN_TASK_REQUIREMENT_KEYS = frozenset({"min_compactions"})
-EVAL_MODEL_TOKEN = "{{EVAL_MODEL}}"
-EVAL_MODEL_PLACEHOLDER = f"eval/{EVAL_MODEL_TOKEN}"
+EVAL_MODEL_PLACEHOLDER = "{{EVAL_MODEL}}"
+ALLOWED_MODEL_OVERRIDE_KEY = f"eval/{EVAL_MODEL_PLACEHOLDER}"
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 THINKING_MODES = ("enabled", "disabled")
@@ -599,19 +599,19 @@ def _validate_placeholder_usage(value: Any, label: str, path: str = "$") -> None
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ConfigError(f"Invalid {label}: key at {path} must be a string")
-            if EVAL_MODEL_TOKEN in key and key != EVAL_MODEL_PLACEHOLDER:
+            if EVAL_MODEL_PLACEHOLDER in key and key != ALLOWED_MODEL_OVERRIDE_KEY:
                 raise ConfigError(
                     f"Invalid {label}: key {key!r} at {path} must not contain "
-                    f"{EVAL_MODEL_TOKEN} unless it is {EVAL_MODEL_PLACEHOLDER!r}"
+                    f"{EVAL_MODEL_PLACEHOLDER} unless it is {ALLOWED_MODEL_OVERRIDE_KEY!r}"
                 )
             _validate_placeholder_usage(item, label, f"{path}.{key}")
     elif isinstance(value, list):
         for idx, item in enumerate(value):
             _validate_placeholder_usage(item, label, f"{path}[{idx}]")
     elif isinstance(value, str):
-        if EVAL_MODEL_TOKEN in value:
+        if EVAL_MODEL_PLACEHOLDER in value:
             raise ConfigError(
-                f"Invalid {label}: value at {path} must not contain {EVAL_MODEL_TOKEN}"
+                f"Invalid {label}: value at {path} must not contain {EVAL_MODEL_PLACEHOLDER}"
             )
 
 
@@ -619,7 +619,7 @@ def _replace_model_key_placeholder(value: Any, model_id: str) -> Any:
     if isinstance(value, dict):
         target_key = f"eval/{model_id}"
         return {
-            (target_key if key == EVAL_MODEL_PLACEHOLDER else key): _replace_model_key_placeholder(
+            (target_key if key == ALLOWED_MODEL_OVERRIDE_KEY else key): _replace_model_key_placeholder(
                 item, model_id
             )
             for key, item in value.items()
@@ -982,8 +982,8 @@ def build_request_pin(
     max_tokens_field = compat.get("maxTokensField") or "max_completion_tokens"
     if max_tokens_field not in ALLOWED_MAX_TOKENS_FIELDS:
         raise ConfigError(
-            "compat.maxTokensField of eval/" + model_id + " must be one of "
-            + ", ".join(ALLOWED_MAX_TOKENS_FIELDS) + f"; got {max_tokens_field!r}"
+            f"compat.maxTokensField of eval/{model_id} must be one of "
+            f"{', '.join(ALLOWED_MAX_TOKENS_FIELDS)}; got {max_tokens_field!r}"
         )
     max_tokens = sampling.get(max_tokens_field, entry.get("maxTokens"))
     temperature = sampling.get("temperature")
