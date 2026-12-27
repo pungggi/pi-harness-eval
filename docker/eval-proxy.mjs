@@ -622,12 +622,6 @@ function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPat
       upRes.on("data", (chunk) => {
         bytesOut += chunk.length;
       });
-      upRes.on("aborted", () => {
-        if (!res.writableEnded) {
-          res.destroy();
-        }
-        logOnce(upstreamStatus, bytesOut);
-      });
       upRes.on("error", () => {
         if (!res.writableEnded) {
           res.destroy();
