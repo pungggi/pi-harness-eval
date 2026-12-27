@@ -3042,38 +3042,22 @@ def execute_single_run(
             else None
         )
         budget_exceeded = threading.Event()
-        if max_tokens > 0:
-            agent_rc, agent_timed_out, duration_sec, stdout_lines = (
-                _run_container_streaming(
-                    agent_cmd,
-                    agent_name,
-                    stdout_log,
-                    stderr_log,
-                    timeout_sec=timeout_sec,
-                    secret=api_key,
-                    tracker=tracker,
-                    collect_stdout=True,
-                    max_tokens=max_tokens,
-                    budget_exceeded=budget_exceeded,
-                    env=agent_env,
-                    stderr_header=stderr_header,
-                )
+        agent_rc, agent_timed_out, duration_sec, stdout_lines = (
+            _run_container_streaming(
+                agent_cmd,
+                agent_name,
+                stdout_log,
+                stderr_log,
+                timeout_sec=timeout_sec,
+                secret=api_key,
+                tracker=tracker,
+                collect_stdout=True,
+                max_tokens=max_tokens,
+                budget_exceeded=budget_exceeded,
+                env=agent_env,
+                stderr_header=stderr_header,
             )
-        else:
-            agent_rc, agent_timed_out, duration_sec, stdout_lines = (
-                _run_container_streaming(
-                    agent_cmd,
-                    agent_name,
-                    stdout_log,
-                    stderr_log,
-                    timeout_sec=timeout_sec,
-                    secret=api_key,
-                    tracker=tracker,
-                    collect_stdout=True,
-                    env=agent_env,
-                    stderr_header=stderr_header,
-                )
-            )
+        )
 
         usage = parse_jsonl_events(stdout_lines)
         agent_failure_status = classify_agent_outcome(
