@@ -241,8 +241,35 @@ exit codes, and step-by-step instructions to add and validate new tasks with
 
 Other coding-agent harnesses can also serve as baselines alongside `stock-pi`.
 
-| Setup | Pass Rate | Cost per Solve | Setup link |
-| --- | --- | --- | --- |
+### Round 1 (December 26 and 27, 2026)
+
+Two setups on the same seven hidden tasks, five passes each, 1800 seconds per run, one model for everyone (`deepseek-v4.1-flash` at list price). Each run got a fresh workspace, the setup mounted read-only, and the hidden tests ran in a separate container with no network.
+
+| Setup | Pass Rate | Runs | Timeouts | Median Time | Cost per Solve | Setup link |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `stock-pi` | 54.3 % | 35 | 4 | 572 s | $0.13 | baseline |
+| `bash-harness` | 34.3 % | 35 | 5 | 272 s | $0.14 | [round1/bash-harness](https://github.com/pungggi/pi-harness-eval/tree/main/setups/bash-harness) |
+
+What the numbers say, and what they do not:
+
+- **The difference is within the noise.** With 35 runs per setup the standard error of a pass rate near 50 % is about 8.4 percentage points, so a gap of 20 points on seven tasks is a signal, not a verdict. It needs more runs and more tasks.
+- **`bash-harness` was faster and cheaper per run**, and solved fewer tasks. Cost per solve ends up level because it divides by the number of solves.
+- **Three `stock-pi` runs and one `bash-harness` run ended in an error, not a result.** They were lost to a shared one-request-at-a-time inference slot and are counted as not passed. This is also why the `stock-pi` run shows as failed on GitHub: two of its jobs exited non-zero because of those errors, while all 35 rows were written.
+- **One task is a trap, not a measurement.** `task_14` demands exact line and column positions for CRLF inside quoted fields; it went 2 of 5 and 0 of 5 and is being replaced.
+
+Per task (passed of 5):
+
+| Task | `stock-pi` | `bash-harness` |
+| --- | ---: | ---: |
+| `task_11` timezone and DST scheduler | 1 | 2 |
+| `task_12` TTL cache | 3 | 3 |
+| `task_14` quoted fields | 2 | 0 |
+| `task_15` retry with deadline | 4 | 1 |
+| `task_16` interval merge | 2 | 1 |
+| `task_17` record store query | 2 | 3 |
+| `task_18` export registry | 5 | 2 |
+
+Raw data: `results.csv` of runs [51971933134](https://github.com/pungggi/pi-harness-eval-tasks/actions/runs/51971933134) (`stock-pi`) and [52134136016](https://github.com/pungggi/pi-harness-eval-tasks/actions/runs/52134136016) (`bash-harness`). The task pack is private; the tasks are described in [Tasks](#tasks).
 
 ## How this is verified
 
