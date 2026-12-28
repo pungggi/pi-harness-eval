@@ -356,7 +356,7 @@ HOOK_UNPINNED_MSG = "Unpinned or external URL/git/tarball package install"
 
 def _is_link_or_junction(path: Path) -> bool:
     """Return True for symlinks and Windows NTFS junctions (including Python 3.11)."""
-    if os.path.islink(path):
+    if path.is_symlink():
         return True
     if _IS_JUNCTION is not None:
         return bool(_IS_JUNCTION(path))
@@ -1010,7 +1010,7 @@ def _resolve_allowlist_path(abs_setup_dir: Path, allowlist_path: Path | None) ->
     if allowlist_path is not None:
         return allowlist_path
     default_path = abs_setup_dir.parent / DEFAULT_ALLOWLIST_FILENAME
-    if default_path.exists() or os.path.islink(default_path):
+    if default_path.exists() or default_path.is_symlink():
         return default_path
     return None
 
@@ -1072,7 +1072,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="allow_list",
         type=Path,
         default=None,
-        help="Optional JSON allow-list file keyed by setup name.",
+        help="Optional JSON allow-list file keyed by setup name (--allowlist is a legacy alias).",
     )
     parser.add_argument(
         "--json",

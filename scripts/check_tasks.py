@@ -635,26 +635,11 @@ def _docker_ready(image: str) -> bool:
         return False
 
 
-def _probe_isolated_pytest() -> bool:
-    """Return True if ``sys.executable -I -B -m pytest --version`` succeeds."""
+def _probe_pytest_flag(flag: str) -> bool:
+    """Return True if ``sys.executable <flag> -B -m pytest --version`` succeeds."""
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-B", "-m", "pytest", "--version"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _probe_user_site_pytest() -> bool:
-    """Return True if ``sys.executable -E -B -m pytest --version`` succeeds."""
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-E", "-B", "-m", "pytest", "--version"],
+            [sys.executable, flag, "-B", "-m", "pytest", "--version"],
             capture_output=True,
             text=True,
             timeout=15,
@@ -1108,8 +1093,8 @@ def main(argv: list[str] | None = None) -> int:
 
     use_isolated_flag = True
     if mode != "docker":
-        if not _probe_isolated_pytest():
-            if _probe_user_site_pytest():
+        if not _probe_pytest_flag("-I"):
+            if _probe_pytest_flag("-E"):
                 use_isolated_flag = False
                 print(
                     "[notice] pytest is installed in user site-packages on this host; "

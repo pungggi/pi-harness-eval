@@ -176,12 +176,15 @@ function filterHeaders(headers, stripSet) {
   return out;
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/g;
+const UNSAFE_LOG_TOKEN_RE = /[^A-Za-z0-9._\[\]-]/g;
+
+function redactSecret(text) {
+  return API_KEY ? text.split(API_KEY).join("[REDACTED]") : text;
+}
+
 function sanitizeLogPath(raw) {
-  let clean = String(raw || "/").replace(/[\x00-\x1f\x7f]/g, "?");
-  if (API_KEY) {
-    clean = clean.split(API_KEY).join("[REDACTED]");
-  }
-  return clean.slice(0, MAX_LOG_PATH_LEN);
+  return redactSecret(String(raw || "/")).replace(CONTROL_CHARS_RE, "?").slice(0, MAX_LOG_PATH_LEN);
 }
 
 function sanitizeLogMethod(method) {
@@ -200,16 +203,14 @@ function sanitizeLogSetup(headers) {
   // The header is client-controlled: redact the raw value first, so a cut can never
   // split the key, then drop every character that is not safe in a log line (the
   // brackets of the redaction marker stay).
-  let text = String(one || "");
-  if (API_KEY) {
-    text = text.split(API_KEY).join("[REDACTED]");
-  }
-  const clean = text.replace(/[^A-Za-z0-9._\[\]-]/g, "?").slice(0, MAX_LOG_SETUP_LEN);
+  const clean = redactSecret(String(one || ""))
+    .replace(UNSAFE_LOG_TOKEN_RE, "?")
+    .slice(0, MAX_LOG_SETUP_LEN);
   return clean || "-";
 }
 
 function sanitizeLogKey(key) {
-  return String(key).replace(/[^A-Za-z0-9._\[\]-]/g, "?").slice(0, MAX_LOG_VALUE_LEN);
+  return String(key).replace(UNSAFE_LOG_TOKEN_RE, "?").slice(0, MAX_LOG_VALUE_LEN);
 }
 
 function logRejected(setup, method, reqPath, reason) {
@@ -235,11 +236,7 @@ function formatLogValue(value) {
   } catch {
     text = "[unserializable]";
   }
-  text = text.replace(/[\x00-\x1f\x7f]/g, "?");
-  if (API_KEY) {
-    text = text.split(API_KEY).join("[REDACTED]");
-  }
-  return text.slice(0, MAX_LOG_VALUE_LEN);
+  return redactSecret(text).replace(CONTROL_CHARS_RE, "?").slice(0, MAX_LOG_VALUE_LEN);
 }
 
 function logRewrite(setup, rewrite) {
@@ -328,15 +325,7 @@ function pinCompletionBody(body, pin) {
   return rewrites;
 }
 
-// Read the whole request, pin it when it is a chat completion, then continue.
-function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done) {
-  const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
-  if (encoding && encoding !== "identity") {
-    req.resume();
-    sendJson(res, 415, { error: "compressed request bodies are not supported" }, method, normalizedPath, startMs, logOnce);
-    return;
-  }
-  const setup = sanitizeLogSetup(req.headers);
+function readLimitedBody(req, res, maxBytes, method, normalizedPath, startMs, logOnce, onBody) {
   const chunks = [];
   let totalBytes = 0;
   let finished = false;
@@ -360,7 +349,7 @@ function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done
       return;
     }
     totalBytes += chunk.length;
-    if (totalBytes > MAX_PIN_BYTES) {
+    if (totalBytes > maxBytes) {
       fail(413, "request body too large");
       return;
     }
@@ -382,7 +371,20 @@ function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done
       return;
     }
     finished = true;
-    const body = Buffer.concat(chunks);
+    onBody(Buffer.concat(chunks));
+  });
+}
+
+// Read the whole request, pin it when it is a chat completion, then continue.
+function readPinnedBody(req, res, method, normalizedPath, startMs, logOnce, done) {
+  const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") {
+    req.resume();
+    sendJson(res, 415, { error: "compressed request bodies are not supported" }, method, normalizedPath, startMs, logOnce);
+    return;
+  }
+  const setup = sanitizeLogSetup(req.headers);
+  readLimitedBody(req, res, MAX_PIN_BYTES, method, normalizedPath, startMs, logOnce, (body) => {
     // Fail closed: only a JSON object with a messages array is a completion request.
     // Anything else is refused and never reaches the upstream.
     let parsed;
@@ -504,61 +506,10 @@ function writeCaptureAtomically(parsed) {
 }
 
 function handleCaptureRequest(req, res, routeKey, basePath, method, normalizedPath, startMs, logOnce) {
-  const chunks = [];
-  let totalBytes = 0;
-  let finished = false;
-
-  const respondTooLarge = () => {
-    if (finished) {
-      return;
-    }
-    finished = true;
-    chunks.length = 0;
-    req.pause();
-    sendJson(
-      res,
-      413,
-      { error: "request body too large" },
-      method,
-      normalizedPath,
-      startMs,
-      logOnce,
-      () => {
-        if (!req.destroyed) {
-          req.destroy();
-        }
-      },
-    );
-  };
-
-  req.on("data", (chunk) => {
-    if (finished) {
-      return;
-    }
-    totalBytes += chunk.length;
-    if (totalBytes > MAX_CAPTURE_BYTES) {
-      respondTooLarge();
-      return;
-    }
-    chunks.push(chunk);
-  });
-  req.on("error", () => {
-    if (!finished && !res.writableEnded) {
-      res.destroy();
-    }
-    logOnce(400, 0);
-  });
-  res.on("error", () => {
-    req.destroy();
-  });
-  req.on("end", () => {
-    if (finished) {
-      return;
-    }
-    finished = true;
+  readLimitedBody(req, res, MAX_CAPTURE_BYTES, method, normalizedPath, startMs, logOnce, (body) => {
     if (routeKey === `POST ${basePath}/chat/completions`) {
       try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        const parsed = JSON.parse(body.toString("utf-8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           writeCaptureAtomically(parsed);
         }
@@ -621,12 +572,6 @@ function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPat
       res.flushHeaders();
       upRes.on("data", (chunk) => {
         bytesOut += chunk.length;
-      });
-      upRes.on("aborted", () => {
-        if (!res.writableEnded) {
-          res.destroy();
-        }
-        logOnce(upstreamStatus, bytesOut);
       });
       upRes.on("error", () => {
         if (!res.writableEnded) {
