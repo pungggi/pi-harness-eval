@@ -254,7 +254,8 @@ What the numbers say, and what they do not:
 
 - **The difference is within the noise.** With 35 runs per setup the standard error of a pass rate near 50 % is about 8.4 percentage points, so a gap of 20 points on seven tasks is a signal, not a verdict. It needs more runs and more tasks.
 - **`bash-harness` was faster and cheaper per run**, and solved fewer tasks. Cost per solve ends up level because it divides by the number of solves.
-- **Three `stock-pi` runs and one `bash-harness` run ended in an error, not a result.** They were lost to a shared one-request-at-a-time inference slot and are counted as not passed. This is also why the `stock-pi` run shows as failed on GitHub: two of its jobs exited non-zero because of those errors, while all 35 rows were written.
+- **The stable signals point the same way.** Tokens per run and the first prompt change little from run to run. Over the runs with a result, `stock-pi` used 3.09 M tokens per run, `bash-harness` 1.63 M. The first prompt was 2,390 tokens for `stock-pi` and 4,604 for `bash-harness`: the setup's own instructions and tools are about 2,200 tokens more on every request. The cache hit rate was 98 % and 97 %.
+- **Three `stock-pi` runs ended in an error, not a result.** They were lost to a shared one-request-at-a-time inference slot, carry no tokens, and are counted as not passed. This is also why the `stock-pi` run shows as failed on GitHub: two of its jobs exited non-zero because of those errors, while all 35 rows were written.
 - **One task is a trap, not a measurement.** `task_14` demands exact line and column positions for CRLF inside quoted fields; it went 2 of 5 and 0 of 5 and is being replaced.
 
 Per task (passed of 5):
