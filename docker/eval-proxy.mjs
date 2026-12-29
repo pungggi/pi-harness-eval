@@ -38,6 +38,13 @@ const API_KEY = process.env.EVAL_API_KEY || "";
 const UPSTREAM_RAW = process.env.EVAL_UPSTREAM_URL || "";
 const PIN_RAW = process.env.EVAL_PIN || "";
 
+// The flat-rate slot allows one in-flight request per key. Two parallel jobs on one
+// key meet "429 Concurrency limit reached"; the agent retries three times with
+// eight seconds and then gives the run up. The proxy waits and sends again, so the
+// run never sees the 429. Delay and attempts can be set for tests.
+const RETRY_429_DELAY_MS = Number(process.env.EVAL_PROXY_429_DELAY_MS ?? 400_000);
+const RETRY_429_ATTEMPTS = Number(process.env.EVAL_PROXY_429_ATTEMPTS ?? 4);
+
 const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
@@ -536,10 +543,20 @@ function handleForwardRequest(req, res, upstream, idleTimeoutMs, method, normali
     });
     return;
   }
-  forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, null);
+  // A retry needs the body again, so every request is read first (the agent's
+  // requests are small JSON; the pinned route has its own size limit above).
+  readLimitedBody(req, res, MAX_PIN_BYTES, method, normalizedPath, startMs, logOnce, (body) => {
+    forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, body);
+  });
 }
 
-function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, pinnedBody) {
+// Only the concurrency limit is retried, told apart by the provider's message
+// (it comes in the body, not in a header). A quota that is used up stays an error.
+function isRetryable429(status, errorBody) {
+  return status === 429 && RETRY_429_ATTEMPTS >= 1 && /concurren|in-flight/i.test(errorBody);
+}
+
+function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, pinnedBody, retryAttempt = 0) {
   const reqStrip = collectStripSet(req.headers, STRIP_REQ_ONLY);
   const fwdHeaders = filterHeaders(req.headers, reqStrip);
   fwdHeaders["host"] = upstream.host;
@@ -553,6 +570,7 @@ function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPat
   let upstreamStatus = 502;
   let bytesOut = 0;
   let timedOut = false;
+  let retried = false;
 
   const upReq = transport.request(
     {
@@ -568,6 +586,34 @@ function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPat
       upstreamStatus = upRes.statusCode || 502;
       const resStrip = collectStripSet(upRes.headers, STRIP_RES_ONLY);
       const resHeaders = filterHeaders(upRes.headers, resStrip);
+      // The concurrency 429 is answered before anything reaches the agent: read
+      // the error body, and if it is the concurrency limit, wait and send the
+      // same request again. Any other 429 (quota) goes through unchanged.
+      if (retryAttempt < RETRY_429_ATTEMPTS && upstreamStatus === 429) {
+        const errChunks = [];
+        upRes.on("data", (chunk) => errChunks.push(chunk));
+        upRes.on("end", () => {
+          if (retried || res.writableEnded) {
+            return;
+          }
+          if (!isRetryable429(upstreamStatus, Buffer.concat(errChunks).toString("utf8"))) {
+            const resStrip = collectStripSet(upRes.headers, STRIP_RES_ONLY);
+            res.writeHead(upstreamStatus, filterHeaders(upRes.headers, resStrip));
+            res.end(Buffer.concat(errChunks));
+            logOnce(upstreamStatus, bytesOut);
+            return;
+          }
+          retried = true;
+          // The 429s on the way are not logged: the access log shows the result
+          // the agent got, so a retried run does not look like a failed one.
+          setTimeout(() => {
+            if (!res.writableEnded) {
+              forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPath, startMs, logOnce, pinnedBody, retryAttempt + 1);
+            }
+          }, RETRY_429_DELAY_MS);
+        });
+        return;
+      }
       res.writeHead(upstreamStatus, resHeaders);
       res.flushHeaders();
       upRes.on("data", (chunk) => {
@@ -630,7 +676,7 @@ function forwardRequest(req, res, upstream, idleTimeoutMs, method, normalizedPat
   if (pinnedBody !== null) {
     upReq.end(pinnedBody);
   } else {
-    req.pipe(upReq);
+    upReq.end();
   }
 }
 
